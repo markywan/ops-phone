@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0E2A47">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="口播看稿">
+<title>口播看稿</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app"><div class="boot">正在打开…</div></div>
+<nav id="tabs" class="tabs hidden">
+  <a href="#today" data-r="today"><span>◉</span>今天</a>
+  <a href="#all" data-r="all"><span>☰</span>全部</a>
+  <a href="#log" data-r="log"><span>●</span>记录<i id="tab-pend" class="hidden"></i></a>
+  <a href="#set" data-r="set"><span>⚙</span>设置</a>
+</nav>
+<div id="sheet" class="sheet hidden"></div>
+<div id="toasts"></div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,947 @@
+'use strict';
+/* 口播看稿（手机 / 平板版）· 运营台 · 实战派｜Mark商务英语
+   排期和文案由 Mac 上的口播工作台加密后放在这里（data.bin），用看稿密码在手机上解开；密码不出手机。
+   点「开录」记下哪条、几点，加密后写回 GitHub（marks 分支），Mac 拉回去，插线拉视频时按这个时间归题。 */
+
+// ---------- 小工具 ----------
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = n => String(n).padStart(2, '0');
+const ymd = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const parseD = s => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); };
+const addDays = (s, n) => { const d = parseD(s); d.setDate(d.getDate() + n); return ymd(d); };
+const today = () => ymd(new Date());
+const WD = ['日', '一', '二', '三', '四', '五', '六'];
+const md2 = s => { const d = parseD(s); return `${d.getMonth() + 1}/${d.getDate()}`; };
+const wd = s => WD[parseD(s).getDay()];
+const hm = t => { const d = new Date(t * 1000); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+const dayOf = t => ymd(new Date(t * 1000));
+const fmtSec = s => { s = Math.max(0, Math.round(s)); return `${Math.floor(s / 60)}:${pad(s % 60)}`; };
+const nowSec = () => Date.now() / 1000;
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem('kb.' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('kb.' + k, JSON.stringify(v)); } catch (e) { } },
+  del(k) { try { localStorage.removeItem('kb.' + k); } catch (e) { } },
+};
+function toast(msg, kind = '') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + kind; el.textContent = msg;
+  $('#toasts').appendChild(el);
+  setTimeout(() => el.remove(), kind === 'err' ? 6000 : 3000);
+}
+const isIPad = () => /iPad/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const devName = () => LS.get('dev', '') || (isIPad() ? 'iPad' : /iPhone/.test(navigator.userAgent) ? 'iPhone' : '手机');
+const standalone = () => window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+
+// ---------- 本机存储（IndexedDB；用不了就退回 localStorage） ----------
+const KV = {
+  db: null,
+  open() {
+    if (!this.db) this.db = new Promise((res, rej) => {
+      try {
+        const r = indexedDB.open('koubo-kangao', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('kv');
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => rej(r.error);
+      } catch (e) { rej(e); }
+    });
+    return this.db;
+  },
+  async get(k) {
+    try {
+      const db = await this.open();
+      return await new Promise(res => { const r = db.transaction('kv').objectStore('kv').get(k); r.onsuccess = () => res(r.result); r.onerror = () => res(undefined); });
+    } catch (e) { return LS.get('kv.' + k, undefined); }
+  },
+  async set(k, v) {
+    try {
+      const db = await this.open();
+      await new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); });
+    } catch (e) { LS.set('kv.' + k, v); }
+  },
+  async del(k) {
+    try {
+      const db = await this.open();
+      await new Promise(res => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').delete(k); t.oncomplete = res; t.onerror = res; });
+    } catch (e) { }
+    LS.del('kv.' + k);
+  },
+};
+
+// ---------- 加解密（和 Mac 上工作台的一样：PBKDF2-SHA256 → AES-256-CBC + HMAC-SHA256） ----------
+const TE = new TextEncoder(), TD = new TextDecoder();
+const B64 = {
+  enc(buf) { const a = new Uint8Array(buf); let s = ''; for (let i = 0; i < a.length; i += 0x8000) s += String.fromCharCode.apply(null, a.subarray(i, i + 0x8000)); return btoa(s); },
+  dec(s) { const b = atob(s); const a = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) a[i] = b.charCodeAt(i); return a; },
+};
+const cat = (a, b) => { const c = new Uint8Array(a.length + b.length); c.set(a); c.set(b, a.length); return c; };
+async function deriveRaw(pw, salt, iter) {
+  const base = await crypto.subtle.importKey('raw', TE.encode(pw), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: B64.dec(salt), iterations: iter }, base, 512);
+  return { salt, raw: B64.enc(bits) };
+}
+async function importKeys(k) {
+  const raw = B64.dec(k.raw);
+  return {
+    salt: k.salt,
+    enc: await crypto.subtle.importKey('raw', raw.slice(0, 32), { name: 'AES-CBC' }, false, ['encrypt', 'decrypt']),
+    mac: await crypto.subtle.importKey('raw', raw.slice(32, 64), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']),
+  };
+}
+async function openEnv(env, K) {
+  if (!env || env.v !== 1) throw new Error('格式不对');
+  const iv = B64.dec(env.iv), ct = B64.dec(env.ct), tag = B64.dec(env.mac);
+  if (!(await crypto.subtle.verify('HMAC', K.mac, tag, cat(iv, ct)))) throw new Error('密码不对');
+  let pt = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-CBC', iv }, K.enc, ct));
+  if (env.gz) pt = new Uint8Array(await new Response(new Blob([pt]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+  return JSON.parse(TD.decode(pt));
+}
+async function seal(obj, K) {
+  const iv = crypto.getRandomValues(new Uint8Array(16));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-CBC', iv }, K.enc, TE.encode(JSON.stringify(obj))));
+  const tag = await crypto.subtle.sign('HMAC', K.mac, cat(iv, ct));
+  return { v: 1, alg: 'A256CBC-HS256', salt: K.salt, gz: 0, iv: B64.enc(iv), ct: B64.enc(ct), mac: B64.enc(tag) };
+}
+
+// ---------- 全局状态 ----------
+const A = { K: null, keyRec: null, env: null, data: null, via: '', fetchedAt: 0, offline: false, events: [], pushing: false, pushErr: '', needPw: false, saltChanged: false };
+const M = { topics: [], byId: {}, days: {}, subs: [], scripts: {}, files: {}, state: { topics: {} }, cfg: {} };
+
+// ---------- 取数据 ----------
+async function fetchEnv() {
+  const gh = A.data && A.data.gh;
+  if (gh && gh.token && gh.repo) {  // 有 GitHub 密钥：直接读仓库里最新的一份（不用等 GitHub Pages 重新发布）
+    try {
+      const r = await fetch(`https://api.github.com/repos/${gh.repo}/contents/data.bin?ref=main`, {
+        headers: { Authorization: 'Bearer ' + gh.token, Accept: 'application/vnd.github.raw+json' }, cache: 'no-store' });
+      if (r.ok) return { env: await r.json(), via: 'GitHub' };
+    } catch (e) { }
+  }
+  const r = await fetch('data.bin?t=' + Date.now(), { cache: 'no-store' });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return { env: await r.json(), via: '网页' };
+}
+
+async function refresh(quiet) {
+  let got = null;
+  try { got = await fetchEnv(); A.offline = navigator.onLine === false; } catch (e) { A.offline = true; }
+  if (got) {
+    A.env = got.env;
+    if (A.K && got.env.salt !== A.K.salt) {  // 电脑上换了看稿密码
+      A.saltChanged = true; A.needPw = true;
+    } else if (A.K) {
+      try {
+        const d = await openEnv(got.env, A.K);
+        if (!A.data || d.gen !== A.data.gen) { A.data = d; build(); }
+        A.via = got.via; A.fetchedAt = Date.now();
+        await KV.set('env', got.env);
+      } catch (e) { A.needPw = true; }
+    } else A.needPw = true;
+  }
+  pushEvents();
+  if (!quiet || A.needPw) render();
+  else renderTop();
+}
+
+async function boot() {
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => { });
+  try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { }
+  A.events = (await KV.get('events')) || [];
+  A.keyRec = await KV.get('keys');
+  if (A.keyRec) { try { A.K = await importKeys(A.keyRec); } catch (e) { A.K = null; } }
+  const cached = await KV.get('env');
+  if (A.K && cached) {
+    try { A.data = await openEnv(cached, A.K); A.env = cached; A.via = '本机存的'; build(); } catch (e) { }
+  }
+  if (!A.data && !A.K) A.needPw = true;
+  render();
+  refresh(true);
+  setInterval(() => { if (document.visibilityState === 'visible') refresh(true); }, 5 * 60 * 1000);
+  setInterval(() => pushEvents(), 60 * 1000);
+  window.addEventListener('online', () => refresh(true));
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    if (route.name === 'p' || route.name === 'cam') wake(true);
+    if (A.pend) showPend();
+    if (Date.now() - A.fetchedAt > 60 * 1000) refresh(true);
+    pushEvents();
+  });
+}
+
+// ---------- 排期（和 Mac 上工作台同一套算法） ----------
+function withAdded(base) {
+  const add = (M.cfg.platforms_add || []).filter(p => !base.includes(p));
+  if (!add.length || !base.includes('抖音')) return base;
+  const i = base.indexOf('抖音') + 1;
+  return [...base.slice(0, i), ...add, ...base.slice(i)];
+}
+function build() {
+  const d = A.data || {};
+  M.scripts = d.scripts || {}; M.files = d.files || {}; M.state = d.state || { topics: {} }; M.cfg = d.cfg || {};
+  M.topics = (d.topics || []).map(t => ({ ...t }));
+  M.byId = {}; M.subs = []; M.days = {};
+  M.topics.forEach(t => {
+    M.byId[t.id] = t;
+    const o = (M.state.topics || {})[t.id];
+    t.eff = o && o.date !== undefined ? o.date : (t.date || '');
+    const m = M.scripts[t.id] && M.scripts[t.id].meta;
+    if (m && m.title && m.title !== t.title) { t.planTitle = t.title; t.title = m.title; }
+    if (m && m.cover && m.cover !== t.cover) { t.planCover = t.cover; t.cover = m.cover; }
+  });
+  const mk = date => (M.days[date] = M.days[date] || { date, node: null, sub: null, mains: [] });
+  const baseMain = {};
+  (d.days || []).forEach(x => { const y = mk(x.date); y.node = x.node; if (x.main) baseMain[x.date] = x.main; });
+  (d.days || []).forEach(x => {
+    if (!x.sub) return;
+    const id = 'F' + x.date.slice(5).replace('-', '');
+    const ref = M.byId[baseMain[x.subRef]];
+    const title = ref && ref.planCover ? x.sub.replace(ref.planCover, ref.cover) : x.sub;
+    const sub = { id, kind: 'sub', date: x.date, eff: x.date, title, refId: baseMain[x.subRef] || null,
+      cover: '跟读版_' + title.replace(/^跟读版｜/, '').replace(/（.*$/, '').trim(), platforms: x.platforms, cat: '跟读版副条' };
+    M.subs.push(sub); M.days[x.date].sub = sub; M.byId[id] = sub;
+  });
+  M.topics.forEach(t => { if (t.eff) mk(t.eff).mains.push(t); });
+}
+const ov = id => (M.state.topics || {})[id] || {};
+const fi = t => M.files[t.id] || { raw: 0, final: 0, cleaned: false };
+const isRec = t => ov(t.id).rec ?? (fi(t).raw > 0 || !!fi(t).cleaned);
+const isEdit = t => ov(t.id).edit ?? (fi(t).final > 0);
+const platsOf = t => withAdded(t.platforms && t.platforms.length ? t.platforms : M.cfg.platforms || []);
+const isPub = t => { const ps = platsOf(t); const p = ov(t.id).pub || {}; return ps.length > 0 && ps.every(x => p[x]); };
+function hasScript(t) {
+  if (t.kind === 'sub') { const r = M.byId[t.refId]; return !!(r && (((M.scripts[r.id] || {}).key_lines || []).length || (r.english || []).length)); }
+  return !!M.scripts[t.id];
+}
+const coverOf = t => (t.cover || t.title || t.id).replace(/^跟读版_/, '跟读·');
+const allItems = () => M.topics.concat(M.subs);
+
+// ---------- 开录记录 ----------
+function marksAll() {
+  const m = {};
+  const mac = (A.data && A.data.marks) || {};
+  Object.entries(mac).forEach(([mk, x]) => { if (x && x.t0) m[mk] = { mk, id: x.id, label: x.label || '', t0: x.t0, t1: x.t1 || null, how: x.how || 'cam', dev: x.dev || '', void: !!x.void, up: 1, n: x.n || 0, mac: true }; });
+  const seen = new Set((A.data && A.data.seen) || []);
+  for (const e of A.events) {
+    if (seen.has(e.ts + '-' + e.r)) continue; // 电脑已经收过这条，以电脑上的为准
+    if (e.ev === 'start') m[e.mk] = Object.assign(m[e.mk] || { n: 0 }, { mk: e.mk, id: e.id, label: e.label, t0: e.t, how: e.how, dev: e.dev, up: e.up ? 1 : 0 });
+    else if (m[e.mk]) {
+      if (e.ev === 'end') m[e.mk].t1 = e.t;
+      if (e.ev === 'void') m[e.mk].void = true;
+      if (e.ev === 'fix') { m[e.mk].id = e.id; m[e.mk].label = e.label; }
+      if (!e.up) m[e.mk].up = 0;
+    }
+  }
+  return Object.values(m).sort((a, b) => b.t0 - a.t0);
+}
+const marksOf = t => marksAll().filter(x => x.id === t.id && !x.void);
+const phoneRec = t => marksOf(t).length > 0;
+const pendCount = () => A.events.filter(e => !e.up).length;
+
+async function saveEvents() { await KV.set('events', A.events); updatePendBadge(); }
+async function addEvent(ev) {
+  ev.ts = Date.now(); ev.r = Math.random().toString(36).slice(2, 8); ev.up = 0;
+  A.events.push(ev);
+  if (A.events.length > 3000) A.events = A.events.slice(-3000);
+  await saveEvents();
+  pushEvents();
+}
+function newMk() { return `${devName().replace(/[^A-Za-z0-9]/g, '') || 'dev'}-${Date.now()}`; }
+async function startMark(t, how) {
+  const mk = newMk(), t0 = nowSec();
+  await addEvent({ ev: 'start', mk, id: t.id, label: coverOf(t), t: t0, dev: devName(), how });
+  return { mk, id: t.id, t0, how };
+}
+const endMark = mk => addEvent({ ev: 'end', mk, t: nowSec() });
+const voidMark = mk => addEvent({ ev: 'void', mk, t: nowSec() });
+const fixMark = (mk, t) => addEvent({ ev: 'fix', mk, id: t.id, label: coverOf(t), t: nowSec() });
+
+async function pushEvents() {
+  const gh = A.data && A.data.gh;
+  if (!gh || !gh.token || !gh.repo || !A.K || A.pushing) { updatePendBadge(); return; }
+  if (!A.events.some(e => !e.up)) { A.pushErr = ''; updatePendBadge(); return; }
+  A.pushing = true;
+  try {
+    for (const e of A.events) {
+      if (e.up) continue;
+      const env = await seal({ ev: e.ev, mk: e.mk, id: e.id, label: e.label, t: e.t, dev: e.dev, how: e.how }, A.K);
+      const r = await fetch(`https://api.github.com/repos/${gh.repo}/contents/m/${e.ts}-${e.r}.json`, {
+        method: 'PUT', headers: { Authorization: 'Bearer ' + gh.token, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: 'm', branch: 'marks', content: B64.enc(TE.encode(JSON.stringify(env))) }) });
+      if (r.ok || r.status === 422) { e.up = Date.now(); A.pushErr = ''; await saveEvents(); }
+      else { A.pushErr = r.status === 401 ? 'GitHub 密钥失效了：在电脑的「手机看稿」里重新贴一个' : r.status === 404 ? '仓库里还没有 marks 分支，或者密钥没选这个仓库' : 'GitHub 返回 ' + r.status; break; }
+    }
+  } catch (err) { A.pushErr = '现在没网，有网了自动传'; }
+  finally { A.pushing = false; updatePendBadge(); if (route.name === 'log') render(); }
+}
+function updatePendBadge() {
+  const gh = A.data && A.data.gh;
+  const n = gh && gh.token ? pendCount() : 0, b = $('#tab-pend');  // 电脑那边没开「传回电脑」就不催
+  if (!b) return;
+  b.textContent = n; b.classList.toggle('hidden', !n);
+}
+
+// ---------- 文案排版（和工作台一样） ----------
+function inline(s) {
+  return esc(s)
+    .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .replace(/〔([^〕]*)〕/g, (m, x) => `<mark class="${/^待你确认/.test(x) ? 'confirm' : 'cue'}">〔${x}〕</mark>`)
+    .replace(/【(雅|新|解)】/g, '<span class="chip">$1</span>');
+}
+function md(src) {
+  const L = (src || '').replace(/\r/g, '').split('\n'); const out = []; let i = 0;
+  const isBlock = l => /^(#{1,4}\s|\s*[-*]\s|\s*\d+[.)、]\s|\s*\|)/.test(l);
+  while (i < L.length) {
+    const l = L[i]; let m;
+    if ((m = l.match(/^(#{1,4})\s+(.*)/))) { out.push(`<h3>${inline(m[2])}</h3>`); i++; continue; }
+    if (/^\s*\|/.test(l)) { while (i < L.length && /^\s*\|/.test(L[i])) i++; continue; }
+    if (/^\s*[-*]\s+/.test(l)) { const r = []; while (i < L.length && /^\s*[-*]\s+/.test(L[i])) r.push(L[i++].replace(/^\s*[-*]\s+/, '')); out.push('<ul>' + r.map(x => `<li>${inline(x)}</li>`).join('') + '</ul>'); continue; }
+    if (/^\s*\d+[.)、]\s+/.test(l)) { const r = []; while (i < L.length && /^\s*\d+[.)、]\s+/.test(L[i])) r.push(L[i++].replace(/^\s*\d+[.)、]\s+/, '')); out.push('<ol>' + r.map(x => `<li>${inline(x)}</li>`).join('') + '</ol>'); continue; }
+    if (!l.trim()) { i++; continue; }
+    const b = []; while (i < L.length && L[i].trim() && !isBlock(L[i])) b.push(L[i++]);
+    out.push(`<p>${b.map(inline).join('<br>')}</p>`);
+  }
+  return out.join('');
+}
+function isEnglishLine(l) {
+  const s = l.replace(/\*\*/g, '');
+  const letters = (s.match(/[A-Za-z]/g) || []).length;
+  const cjk = (s.match(/[㐀-鿿]/g) || []).length;
+  return (letters >= 6 && cjk <= 2) || (letters > 12 && letters > cjk * 3);
+}
+function scriptBlocks(body) {
+  const out = [];
+  (body || '').split('\n').forEach(raw => {
+    const l = raw.trim();
+    if (!l || /^#/.test(l) || /^封面小标题/.test(l) || /^---+$/.test(l)) return;
+    let type = 'zh';
+    if (/^[（(].*[）)]$/.test(l) && /[㐀-鿿]/.test(l)) type = 'tr';
+    else if (isEnglishLine(l)) type = 'en';
+    out.push({ type, text: l });
+  });
+  return out;
+}
+function promptBlocks(t) {
+  if (t.kind === 'sub') {
+    const ref = M.byId[t.refId]; const sc = ref && M.scripts[ref.id];
+    const lines = ((sc && sc.key_lines && sc.key_lines.length) ? sc.key_lines : (ref && ref.english)) || [];
+    const blocks = sc ? scriptBlocks(sc.body) : [];
+    const strip = s => s.replace(/\*\*/g, '').trim();
+    const out = [{ type: 'zh', text: `跟读版｜${t.cover.replace(/^跟读版_/, '')}` }, { type: 'zh', text: '这几句，跟我读两遍。' }];
+    lines.forEach(en => {
+      const k = blocks.findIndex(b => b.type === 'en' && strip(b.text) === strip(en));
+      const tr = k >= 0 && blocks[k + 1] && blocks[k + 1].type === 'tr' ? blocks[k + 1].text : '';
+      out.push({ type: 'en', text: en }); if (tr) out.push({ type: 'tr', text: tr }); out.push({ type: 'en', text: en });
+    });
+    return out;
+  }
+  const sc = M.scripts[t.id];
+  if (sc) return scriptBlocks(sc.body);
+  return [{ type: 'zh', text: '〔这条的文案还没写好，先按选题信息讲〕' }, { type: 'zh', text: t.scene || '' },
+    ...(t.wrong ? [{ type: 'en', text: t.wrong }, { type: 'tr', text: '（常见错句）' }] : []),
+    ...(t.english || []).map(e => ({ type: 'en', text: e }))].filter(b => b.text);
+}
+const BASE_CPM = 250;
+function units(b) {
+  const s = b.text.replace(/\*\*/g, '').replace(/〔[^〕]*〕/g, '');
+  const cjk = (s.match(/[㐀-鿿]/g) || []).length;
+  const words = (s.match(/[A-Za-z][A-Za-z'’\-]*/g) || []).length;
+  const nums = (s.match(/\d+/g) || []).length;
+  const pause = b.type === 'en' ? 1.1 : b.type === 'tr' ? 0.3 : 0.5;
+  return { u: cjk + words * 1.7 + nums * 1.5, pause };
+}
+const estSeconds = (blocks, cpm) => blocks.reduce((a, b) => { const { u, pause } = units(b); return a + u / (BASE_CPM / 60) + pause; }, 0) * BASE_CPM / cpm;
+
+// ---------- 提词器（和工作台录制间的一样，改成手指拖、点一下停） ----------
+const P = { cpm: LS.get('cpm', 260), font: LS.get('pFont', isIPad() ? 46 : 30), mirror: LS.get('pMirror', false), readFrac: LS.get('pRead', 0.22), countdown: LS.get('pCount', true) };
+class Prompter {
+  constructor(box, opt = {}) {
+    this.box = box; this.inner = $('.prompter-inner', box); this.v = 0; this.playing = false; this.marks = []; this.total = 0; this.last = 0; this.cur = -1;
+    this.fontKey = opt.fontKey || 'font';
+    let y0 = null, y = null, t0 = 0, moved = 0;
+    box.addEventListener('pointerdown', e => { y0 = y = e.clientY; t0 = Date.now(); moved = 0; try { box.setPointerCapture(e.pointerId); } catch (err) { } });
+    box.addEventListener('pointermove', e => { if (y === null) return; moved = Math.max(moved, Math.abs(e.clientY - y0)); this.nudge(y - e.clientY); y = e.clientY; });
+    box.addEventListener('pointerup', () => { if (y0 !== null && moved < 8 && Date.now() - t0 < 350 && this.ontap) this.ontap(); y0 = y = null; });
+    box.addEventListener('pointercancel', () => { y0 = y = null; });
+    this.ro = new ResizeObserver(() => this.relayout()); this.ro.observe(box);
+    const loop = ts => { this.step(ts); this.raf = requestAnimationFrame(loop); };
+    this.raf = requestAnimationFrame(loop);
+  }
+  get fontPx() { return this.fontKey === 'camFont' ? LS.get('camFont', 24) : P.font; }
+  destroy() { cancelAnimationFrame(this.raf); this.ro.disconnect(); }
+  setBlocks(blocks) {
+    this.blocks = blocks;
+    this.inner.style.fontSize = this.fontPx + 'px';
+    this.inner.innerHTML = blocks.map((b, i) => `<p class="pb ${b.type}" data-i="${i}">${inline(b.text)}</p>`).join('') + '<div style="height:70vh"></div>';
+    this.cur = -1; this.v = 0; this.playing = false;
+    requestAnimationFrame(() => this.relayout());
+  }
+  relayout() {
+    if (!this.blocks) return;
+    const keep = this.total ? this.v / this.total : 0;
+    this.inner.style.fontSize = this.fontPx + 'px';
+    let t = 0;
+    this.marks = $$('.pb', this.inner).map((el, i) => {
+      const { u, pause } = units(this.blocks[i]);
+      const dur = u / (BASE_CPM / 60) + pause;
+      const m = { el, top: el.offsetTop, h: el.offsetHeight || 1, t0: t, dur }; t += dur; return m;
+    });
+    this.total = t; this.v = keep * t; this.render();
+  }
+  posAt(v) {
+    const ms = this.marks; if (!ms.length) return 0;
+    const m = ms.find(x => v < x.t0 + x.dur) || ms[ms.length - 1];
+    return m.top + Math.min(1, Math.max(0, (v - m.t0) / m.dur)) * m.h;
+  }
+  vAt(pos) {
+    for (const m of this.marks) if (pos < m.top + m.h) return m.t0 + Math.max(0, (pos - m.top) / m.h) * m.dur;
+    return this.total;
+  }
+  step(ts) {
+    const dt = this.last ? Math.min(0.1, (ts - this.last) / 1000) : 0; this.last = ts;
+    if (this.playing) {
+      this.v = Math.min(this.total, this.v + dt * P.cpm / BASE_CPM);
+      if (this.v >= this.total) { this.playing = false; this.onchange && this.onchange(); }
+      this.render();
+    }
+  }
+  render() {
+    const y = this.box.clientHeight * (this.fontKey === 'camFont' ? 0.3 : P.readFrac);
+    const pos = this.posAt(this.v);
+    this.inner.style.transform = `translateY(${y - pos}px)` + (P.mirror && this.fontKey !== 'camFont' ? ' scaleX(-1)' : '');
+    const rl = $('.readline', this.box); if (rl) rl.style.top = y + 'px';
+    const cur = this.marks.findIndex(m => this.v < m.t0 + m.dur);
+    if (cur !== this.cur) { this.marks.forEach((m, i) => m.el.classList.toggle('cur', i === cur || (cur < 0 && i === this.marks.length - 1))); this.cur = cur; }
+    this.ontick && this.ontick();
+  }
+  nudge(px) { this.v = Math.max(0, Math.min(this.total, this.vAt(this.posAt(this.v) + px))); this.render(); }
+  seek(v) { this.v = v; this.render(); }
+  play() { if (this.v >= this.total) this.v = 0; this.playing = true; this.onchange && this.onchange(); }
+  pause() { this.playing = false; this.onchange && this.onchange(); }
+  toggle() { this.playing ? this.pause() : this.play(); }
+  left() { return (this.total - this.v) * BASE_CPM / P.cpm; }
+}
+let WL = null;
+async function wake(on) {
+  try {
+    if (on && 'wakeLock' in navigator) { if (!WL) { WL = await navigator.wakeLock.request('screen'); WL.addEventListener('release', () => { WL = null; }); } }
+    else if (!on && WL) { await WL.release(); WL = null; }
+  } catch (e) { }
+}
+function countdown(box, n = 3) {
+  return new Promise(res => {
+    if (!P.countdown) return res();
+    const el = document.createElement('div'); el.className = 'count'; box.appendChild(el);
+    const tick = () => { if (n <= 0) { el.remove(); return res(); } el.textContent = n--; setTimeout(tick, 1000); };
+    tick();
+  });
+}
+
+// ---------- 路由 ----------
+let route = { name: 'today', arg: '' };
+const PR = { p: null, cam: null };
+function parseRoute() {
+  const h = decodeURIComponent(location.hash.slice(1) || 'today');
+  const [name, ...rest] = h.split('/');
+  return { name, arg: rest.join('/') };
+}
+window.addEventListener('hashchange', () => render());
+function leaving(prev) {
+  if (prev.name === 'p' || prev.name === 'cam') { wake(false); if (PR.p) { PR.p.destroy(); PR.p = null; } }
+  if (prev.name === 'cam') camClose();
+}
+function render() {
+  const prev = route; route = parseRoute();
+  if (prev.name !== route.name || prev.arg !== route.arg) leaving(prev);
+  const app = $('#app');
+  const full = route.name === 'p' || route.name === 'cam';
+  document.body.classList.toggle('full', full && !A.needPw);
+  if (A.needPw || !A.data) {
+    $('#tabs').classList.add('hidden');
+    return pageLock(app);
+  }
+  $('#tabs').classList.toggle('hidden', full);
+  $$('#tabs a').forEach(a => a.classList.toggle('on', a.dataset.r === route.name || (route.name === 't' && a.dataset.r === LS.get('lastList', 'today'))));
+  const pages = { today: pageToday, all: pageAll, t: pageTopic, p: pagePrompt, cam: pageCam, log: pageLog, set: pageSet };
+  (pages[route.name] || pageToday)(app);
+  if (!full) window.scrollTo(0, route.name === prev.name && route.arg === prev.arg ? window.scrollY : 0);
+  updatePendBadge();
+  if (A.pend && !full) showPend();
+}
+function topBar(title, sub, back) {
+  return `<div class="top">${back ? `<a class="back" href="${back}">‹</a>` : ''}<div style="flex:1;min-width:0"><h1>${esc(title)}</h1>${sub ? `<div class="sub" id="top-sub">${sub}</div>` : ''}</div></div>`;
+}
+function dataLine() {
+  const gen = A.data && A.data.gen ? A.data.gen.slice(5, 16) : '';
+  return `<span class="dot ${A.offline ? 'off' : ''}"></span>${A.offline ? '没网，用的是存在手机上的' : '已是最新'} · 电脑上更新于 ${esc(gen)}`;
+}
+function renderTop() { const s = $('#top-sub'); if (s && route.name === 'today') s.innerHTML = dataLine(); }
+
+// ---------- 解锁 ----------
+function pageLock(el) {
+  el.innerHTML = `<div class="lock">
+    <img src="icon-180.png" alt="">
+    <h1>口播看稿</h1>
+    <p>${A.saltChanged ? '电脑上换了看稿密码，输一次新的。' : '输入在电脑口播工作台「手机看稿」里设的看稿密码。输一次就记住，以后直接打开。'}</p>
+    <form id="lockf"><input type="password" id="pw" autocomplete="current-password" placeholder="看稿密码" autofocus>
+    <button class="btn pri block" type="submit" id="pwbtn">打开</button></form>
+    <div class="err" id="pwerr"></div>
+    ${!standalone() && /iPhone|iPad/.test(navigator.userAgent) ? '<p class="small">打开后建议点 Safari 下方的「分享」→「添加到主屏幕」：以后从桌面点开，没网也能看，记录也不会被 Safari 清掉。</p>' : ''}
+  </div>`;
+  $('#lockf').addEventListener('submit', async e => {
+    e.preventDefault();
+    const pw = $('#pw').value; if (!pw) return;
+    $('#pwbtn').disabled = true; $('#pwbtn').textContent = '正在解开…'; $('#pwerr').textContent = '';
+    try {
+      if (!A.env) { const g = await fetchEnv(); A.env = g.env; A.via = g.via; }
+      const rec = await deriveRaw(pw, A.env.salt, A.env.iter || 600000);
+      const K = await importKeys(rec);
+      const d = await openEnv(A.env, K);
+      A.K = K; A.keyRec = rec; A.data = d; A.needPw = false; A.saltChanged = false; A.fetchedAt = Date.now();
+      await KV.set('keys', rec); await KV.set('env', A.env);
+      build(); render(); pushEvents();
+    } catch (err) {
+      $('#pwerr').textContent = /密码不对/.test(err.message) ? '密码不对，再试一次' : (A.env ? '解不开：' + err.message : '连不上，第一次打开要有网');
+      $('#pwbtn').disabled = false; $('#pwbtn').textContent = '打开';
+    }
+  });
+}
+
+// ---------- 列表行 ----------
+function chips(t) {
+  const c = [];
+  if (isRec(t)) c.push('<span class="chip ok">已进电脑</span>');
+  else if (phoneRec(t)) {
+    const ms = marksOf(t); const got = ms.some(m => m.n > 0);
+    c.push(`<span class="chip ${got ? 'ok' : 'ph'}">${got ? '已进电脑' : '手机已录'}</span>`);
+  }
+  if (isEdit(t)) c.push('<span class="chip ok">已剪</span>');
+  if (isPub(t)) c.push('<span class="chip ok">已发</span>');
+  if (!hasScript(t)) c.push('<span class="chip">还没文案</span>');
+  return c.join('');
+}
+function row(t, list) {
+  const d = t.eff || '';
+  return `<a class="row" href="#t/${esc(t.id)}" data-list="${list || ''}">
+    <div class="d">${d ? `<b>${md2(d)}</b>周${wd(d)}` : '<b>备用</b>'}</div>
+    <div class="m"><div class="c">${esc(coverOf(t))}</div><div class="t">${esc(t.title || '')}</div>
+      <div class="chips"><span class="chip id">${esc(t.id)}</span>${chips(t)}</div></div>
+    <div class="go">›</div></a>`;
+}
+document.addEventListener('click', e => {
+  const a = e.target.closest('a.row[data-list]');
+  if (a && a.dataset.list) LS.set('lastList', a.dataset.list);
+});
+
+// ---------- 今天 ----------
+function pageToday(el) {
+  const d = today();
+  const day = M.days[d];
+  const todays = day ? [...day.mains, ...(day.sub ? [day.sub] : [])] : [];
+  const notDone = t => !isRec(t) && !phoneRec(t);
+  const next = [];
+  for (let i = 1; i <= 7; i++) { const x = M.days[addDays(d, i)]; if (x) { x.mains.forEach(t => next.push(t)); if (x.sub) next.push(x.sub); } }
+  const overdue = allItems().filter(t => t.eff && t.eff < d && hasScript(t) && notDone(t)).sort((a, b) => (a.eff < b.eff ? 1 : -1));
+  const waiting = marksAll().filter(m => !m.void && !m.n && M.byId[m.id] && !isRec(M.byId[m.id]));
+  const main = todays.find(t => t.kind !== 'sub') || todays[0];
+  el.innerHTML = topBar(`今天 ${md2(d)} 周${wd(d)}`, dataLine()) + `<div class="wrap">
+    ${main ? `<div class="today-big">
+      <div class="k">今天排的</div>
+      <a href="#t/${esc(main.id)}" data-list="today" class="row-link"><div class="c">${esc(coverOf(main))}</div><div class="t">${esc(main.title || '')}</div></a>
+      <div class="chips" style="margin-top:6px"><span class="chip">${esc(main.id)}</span>${chips(main)}</div>
+      <div class="btns"><a class="btn gold" href="#p/${esc(main.id)}">▶ 提词</a><button class="btn ghost" data-act="rec" data-id="${esc(main.id)}">● 开录</button><a class="btn ghost" href="#t/${esc(main.id)}">看文案</a></div>
+    </div>` : `<div class="card"><div class="empty">今天没排口播。${day && day.node ? esc(day.node) : ''}</div></div>`}
+    ${todays.filter(t => t !== main).length ? `<div class="card"><h2>今天还有</h2>${todays.filter(t => t !== main).map(t => row(t, 'today')).join('')}</div>` : ''}
+    ${day && day.node && main ? `<div class="note">📌 ${esc(day.node)}</div>` : ''}
+    ${waiting.length ? `<div class="card"><h2>手机上录了、还没进电脑 <span class="n">${waiting.length} 次</span></h2>
+      ${waiting.slice(0, 8).map(m => `<div class="row"><div class="d"><b>${md2(dayOf(m.t0))}</b>${hm(m.t0)}</div><div class="m"><div class="c">${esc(m.label || m.id)}</div><div class="t">${esc(m.dev || '')} · ${m.how === 'web' ? '网页里录的' : '相机录的'} · ${m.up ? '记录已传到电脑' : '记录还没传（有网自动传）'}</div></div></div>`).join('')}
+      <div class="small muted" style="padding:6px 2px 2px">回去用线把手机插到 Mac 上（解锁一下），视频会自动拉过去归到这几条。</div></div>` : ''}
+    <div class="two">
+    <div class="card"><h2>接下来 7 天 <span class="n">${next.length} 条</span></h2>${next.map(t => row(t, 'today')).join('') || '<div class="empty">没有了。</div>'}</div>
+    <div class="card"><h2>之前排的、还没录 <span class="n">${overdue.length} 条</span></h2>${overdue.slice(0, 12).map(t => row(t, 'today')).join('') || '<div class="empty">都录了。</div>'}
+      ${overdue.length > 12 ? `<a class="btn sm block" href="#all" style="margin:6px 0 4px">看全部 ${overdue.length} 条</a>` : ''}</div>
+    </div>
+  </div>`;
+}
+
+// ---------- 全部 ----------
+function pageAll(el) {
+  const f = LS.get('allF', 'todo'); const q = LS.get('allQ', '');
+  el.innerHTML = topBar('全部题目', `${M.topics.length} 条主题 · ${Object.keys(M.scripts).length} 条有文案`) + `<div class="wrap">
+    <input class="search" id="q" placeholder="搜编号、封面字、标题、英文" value="${esc(q)}">
+    <div class="seg">${[['todo', '待录'], ['phone', '手机已录'], ['done', '已进电脑'], ['all', '全部']].map(([k, l]) => `<button data-f="${k}" class="${f === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+    <div class="card" id="all-list"></div></div>`;
+  const draw = () => {
+    const qq = LS.get('allQ', '').trim().toLowerCase(); const ff = LS.get('allF', 'todo');
+    let xs = allItems().filter(t => {
+      if (ff === 'todo' && (isRec(t) || phoneRec(t))) return false;
+      if (ff === 'phone' && !(phoneRec(t) && !isRec(t))) return false;
+      if (ff === 'done' && !isRec(t)) return false;
+      if (!qq) return true;
+      const sc = M.scripts[t.id] || {};
+      return [t.id, t.cover, t.title, t.planTitle, (t.english || []).join(' '), (sc.key_lines || []).join(' ')].join(' ').toLowerCase().includes(qq);
+    });
+    xs.sort((a, b) => (a.eff || '9999') < (b.eff || '9999') ? -1 : (a.eff || '9999') > (b.eff || '9999') ? 1 : a.id < b.id ? -1 : 1);
+    $('#all-list').innerHTML = xs.slice(0, 200).map(t => row(t, 'all')).join('') || '<div class="empty">没有。</div>';
+  };
+  $('#q').addEventListener('input', e => { LS.set('allQ', e.target.value); draw(); });
+  $$('.seg button', el).forEach(b => b.addEventListener('click', () => { LS.set('allF', b.dataset.f); $$('.seg button', el).forEach(x => x.classList.toggle('on', x === b)); draw(); }));
+  draw();
+}
+
+// ---------- 一条题 ----------
+function pageTopic(el) {
+  const t = M.byId[route.arg];
+  if (!t) { el.innerHTML = topBar('找不到这条', '', '#today') + '<div class="wrap"><div class="card"><div class="empty">电脑上可能删了或改了编号。</div></div></div>'; return; }
+  const sc = t.kind === 'sub' ? null : M.scripts[t.id];
+  const ref = t.kind === 'sub' ? M.byId[t.refId] : null;
+  const refSc = ref && M.scripts[ref.id];
+  const meta = (sc && sc.meta) || {};
+  const keys = (sc && sc.key_lines && sc.key_lines.length ? sc.key_lines : (t.kind === 'sub' ? ((refSc && refSc.key_lines) || (ref && ref.english) || []) : t.english)) || [];
+  const wrong = meta.wrong_line || (t.wrong && /[A-Za-z]{3,}/.test(t.wrong) ? t.wrong : '');
+  const blocks = promptBlocks(t);
+  const secs = meta.est_seconds ? +meta.est_seconds : estSeconds(blocks, P.cpm);
+  const ms = marksAll().filter(m => m.id === t.id);
+  const back = '#' + LS.get('lastList', 'today');
+  el.innerHTML = topBar(`${t.id}${t.eff ? ' · ' + md2(t.eff) + ' 周' + wd(t.eff) : ' · 备用'}`, '', back) + `<div class="wrap">
+    <div class="head"><h1>${esc(t.title || coverOf(t))}</h1>
+      <span class="cover">封面：${esc(coverOf(t))}${meta.cover_sub ? ' ／ ' + esc(meta.cover_sub) : ''}</span>
+      <div class="chips" style="margin-top:8px">${[t.cat, t.sub, t.level, t.material].filter(Boolean).map(x => `<span class="chip">${esc(x)}</span>`).join('')}<span class="chip">约 ${fmtSec(secs)}</span>${chips(t)}</div></div>
+    <div class="acts">
+      <a class="btn gold" href="#p/${esc(t.id)}"><span>▶</span>提词</a>
+      <button class="btn red" data-act="rec" data-id="${esc(t.id)}"><span>●</span>开录·用相机</button>
+      <a class="btn pri" href="#cam/${esc(t.id)}"><span>◎</span>边看边录</a>
+    </div>
+    ${meta.notes ? `<div class="note">📌 录前提醒：${inline(meta.notes)}</div>` : ''}
+    ${keys.length || wrong ? `<div class="keys"><div class="k">这条要教的英文</div>
+      ${wrong ? `<div class="en"><span class="wrong">${esc(wrong.replace(/\*\*/g, ''))}</span> <span class="small" style="color:#ff9c9c">✗ 常见错句</span></div>` : ''}
+      ${keys.map(k => `<div class="en">${inline(k)}</div>`).join('')}
+      ${meta.tips ? `<div class="small" style="opacity:.8;margin-top:6px">小 tips：${inline(meta.tips)}</div>` : ''}</div>` : ''}
+    <div class="card script"><h2>${t.kind === 'sub' ? '跟读稿' : '正文'} <span class="n">${sc ? (sc.chars || '') + ' 字' : ''}</span></h2>
+      ${blocks.map(b => `<p class="${b.type}">${inline(b.text)}</p>`).join('')}</div>
+    ${sc && sc.alt ? `<div class="card md"><h2>备选说法</h2>${md(sc.alt)}</div>` : ''}
+    ${sc && sc.visual ? `<details class="card md"><summary>画面提示（剪辑用）</summary>${md(sc.visual)}</details>` : ''}
+    ${t.planTitle ? `<div class="small muted" style="margin:0 2px 12px">排期表原题：${esc(t.planTitle)}</div>` : ''}
+    <div class="card"><h2>这条的录制记录 <span class="n">${ms.filter(m => !m.void).length} 次</span></h2>
+      <div class="marks">${ms.map(markRow).join('') || '<div class="empty">还没录过。点「开录」会记下时间，回到电脑按这个时间把视频归到这条。</div>'}</div></div>
+  </div>`;
+}
+function markRow(m) {
+  const st = m.void ? '不算' : m.n ? `已进电脑 ${m.n} 段` : '等插线拉视频';
+  const dur = m.t1 ? ` · ${fmtSec(m.t1 - m.t0)}` : '';
+  return `<div class="mrow ${m.void ? 'void' : ''}"><div class="tm">${md2(dayOf(m.t0))} ${hm(m.t0)}</div>
+    <div class="grow"><div>${esc(m.label || m.id)} <span class="muted small">${esc(m.id)}</span></div>
+    <div class="small muted">${esc(m.dev || '')} · ${m.how === 'web' ? '网页录' : '相机录'}${dur} · ${m.up ? '' : '记录待传 · '}${st}</div></div>
+    ${m.void ? '' : `<button class="btn sm" data-act="mfix" data-mk="${esc(m.mk)}">改</button>`}</div>`;
+}
+
+// ---------- 开录（用系统相机） ----------
+A.pend = LS.get('pend', null);
+if (A.pend && nowSec() - A.pend.t0 > 6 * 3600) { A.pend = null; LS.del('pend'); }
+let pendTimer = null;
+async function recWithCamera(t) {
+  if (A.pend) return showPend();
+  const m = await startMark(t, 'cam');
+  A.pend = m; LS.set('pend', m);
+  showPend();
+  const sc = LS.get('shortcut', '');
+  if (sc) setTimeout(() => { location.href = 'shortcuts://run-shortcut?name=' + encodeURIComponent(sc); }, 300);
+}
+function showPend() {
+  const p = A.pend; if (!p) return;
+  const t = M.byId[p.id];
+  const sc = LS.get('shortcut', '');
+  const sh = $('#sheet');
+  sh.innerHTML = `<div class="box">
+    <h3><span class="recdot"></span>${esc(t ? coverOf(t) : p.id)} <span class="muted small">${esc(p.id)}</span></h3>
+    <div class="small muted">${hm(p.t0)} 记下开录 · 已经</div>
+    <div class="big-time" id="pend-t">${fmtSec(nowSec() - p.t0)}</div>
+    <ol class="steps">
+      <li>${isIPad() ? '这台平板当提词器：点「去提词」开始滚屏；用手机的相机录。' : '按手机侧面的<b>相机控制键</b>（或锁屏右下角的相机）打开相机，切到「视频」录。'}</li>
+      <li>同一条录几遍都行，全录完再回到这里点「录完了」。</li>
+    </ol>
+    <div class="btns" style="margin-bottom:8px">
+      ${sc ? `<a class="btn" href="shortcuts://run-shortcut?name=${encodeURIComponent(sc)}">打开相机</a>` : ''}
+      <a class="btn gold" href="#p/${esc(p.id)}" data-act="pendp">去提词</a>
+    </div>
+    <div class="btns"><button class="btn" data-act="pendvoid">这次不算</button><button class="btn red" data-act="penddone">■ 录完了</button></div>
+  </div>`;
+  sh.classList.remove('hidden');
+  clearInterval(pendTimer);
+  pendTimer = setInterval(() => { const x = $('#pend-t'); if (!x || !A.pend) return clearInterval(pendTimer); x.textContent = fmtSec(nowSec() - A.pend.t0); }, 1000);
+}
+function closeSheet() { $('#sheet').classList.add('hidden'); $('#sheet').innerHTML = ''; clearInterval(pendTimer); }
+async function pendFinish(kind) {
+  const p = A.pend; if (!p) return closeSheet();
+  if (kind === 'void') await voidMark(p.mk); else await endMark(p.mk);
+  A.pend = null; LS.del('pend'); closeSheet();
+  toast(kind === 'void' ? '这次不算，已作废' : `记下了：${hm(p.t0)}–${hm(nowSec())} 录的归到 ${p.id}`, 'ok');
+  render();
+}
+
+// ---------- 提词页 ----------
+function pagePrompt(el) {
+  const t = M.byId[route.arg];
+  if (!t) { location.hash = 'today'; return; }
+  const live = A.pend && A.pend.id === t.id;
+  el.innerHTML = `<div class="pr">
+    <div class="pr-top"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="p-left"></span></div>
+    <div class="prompter ${P.mirror ? 'mirror' : ''}" id="prompter"><div class="readline"></div><div class="fade-top"></div><div class="fade-bot"></div><div class="prompter-inner"></div></div>
+    <div class="pr-bar">
+      <div class="r">
+        <button class="btn" id="pplay" style="flex:1">▶ 滚屏</button>
+        <button class="btn" id="ptop">⟲</button>
+        ${live ? `<button class="btn red" id="pdone" style="flex:1.3">■ 录完了</button>` : `<button class="btn red" id="prec" style="flex:1.3">● 开录并滚屏</button>`}
+        <button class="btn" id="pmore">⋯</button>
+      </div>
+      <div class="more ${LS.get('pMore', false) ? '' : 'hidden'}" id="more1">
+        <div class="r"><label>语速 <input type="range" min="150" max="380" step="5" value="${P.cpm}" id="cpm"><span class="v" id="cpm-v">${P.cpm}</span></label></div>
+        <div class="r"><label>字号 <input type="range" min="20" max="84" step="2" value="${P.font}" id="pfont"><span class="v" id="pfont-v">${P.font}</span></label></div>
+        <div class="r"><button class="btn sm ${P.readFrac < 0.3 ? 'on' : ''}" id="pread" style="flex:1">${P.readFrac < 0.3 ? '读的位置：上面' : '读的位置：中间'}</button>
+          <button class="btn sm ${P.mirror ? 'on' : ''}" id="pmirror" style="flex:1">镜像（提词镜用）</button>
+          <button class="btn sm ${P.countdown ? 'on' : ''}" id="pcount" style="flex:1">倒数 3 秒</button></div>
+      </div>
+    </div></div>`;
+  const pr = PR.p = new Prompter($('#prompter'));
+  pr.setBlocks(promptBlocks(t));
+  const btn = $('#pplay');
+  pr.onchange = () => { btn.textContent = pr.playing ? '❚❚ 暂停' : '▶ 滚屏'; };
+  pr.ontick = () => { const x = $('#p-left'); if (x) x.textContent = `剩 ${fmtSec(pr.left())}`; };
+  pr.ontap = () => pr.toggle();
+  btn.addEventListener('click', async () => { if (pr.playing) return pr.pause(); if (pr.v <= 0.01) await countdown($('#prompter')); pr.play(); });
+  $('#ptop').addEventListener('click', () => { pr.pause(); pr.seek(0); });
+  const rec = $('#prec');
+  if (rec) rec.addEventListener('click', async () => {
+    const m = await startMark(t, 'cam'); A.pend = m; LS.set('pend', m);
+    rec.outerHTML = `<button class="btn red" id="pdone" style="flex:1.3">■ 录完了</button>`;
+    bindDone();
+    pr.pause(); pr.seek(0); await countdown($('#prompter')); pr.play();
+    toast(`${hm(m.t0)} 记下开录 ${t.id}`, 'ok');
+  });
+  const bindDone = () => { const d = $('#pdone'); if (d) d.addEventListener('click', async () => { pr.pause(); await pendFinish('done'); }); };
+  bindDone();
+  $('#pmore').addEventListener('click', () => { const on = !LS.get('pMore', false); LS.set('pMore', on); $('#more1').classList.toggle('hidden', !on); requestAnimationFrame(() => pr.relayout()); });
+  $('#cpm').addEventListener('input', e => { P.cpm = +e.target.value; $('#cpm-v').textContent = P.cpm; LS.set('cpm', P.cpm); pr.render(); });
+  $('#pfont').addEventListener('input', e => { P.font = +e.target.value; $('#pfont-v').textContent = P.font; LS.set('pFont', P.font); pr.relayout(); });
+  $('#pread').addEventListener('click', e => { P.readFrac = P.readFrac < 0.3 ? 0.4 : 0.22; LS.set('pRead', P.readFrac); e.target.textContent = P.readFrac < 0.3 ? '读的位置：上面' : '读的位置：中间'; e.target.classList.toggle('on', P.readFrac < 0.3); pr.render(); });
+  $('#pmirror').addEventListener('click', e => { P.mirror = !P.mirror; LS.set('pMirror', P.mirror); e.target.classList.toggle('on', P.mirror); pr.render(); });
+  $('#pcount').addEventListener('click', e => { P.countdown = !P.countdown; LS.set('pCount', P.countdown); e.target.classList.toggle('on', P.countdown); });
+  wake(true);
+}
+
+// ---------- 边看边录（网页里用摄像头录，字浮在画面上） ----------
+const C = { stream: null, rec: null, chunks: [], facing: LS.get('facing', 'user'), mark: null, t0: 0, timer: null, blob: null, url: '' };
+function pickMime() {
+  if (!window.MediaRecorder) return null;
+  for (const m of ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'])
+    if (MediaRecorder.isTypeSupported(m)) return m;
+  return '';
+}
+function stopStream() { if (C.stream) { C.stream.getTracks().forEach(x => x.stop()); C.stream = null; } }
+function camClose() {
+  if (C.rec && C.rec.state === 'recording') { try { C.rec.stop(); } catch (e) { } }
+  clearInterval(C.timer); stopStream();
+}
+async function openCam() {
+  stopStream();
+  const hi = LS.get('camQ', '1080') !== '720';
+  C.stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: C.facing, width: { ideal: hi ? 1080 : 720 }, height: { ideal: hi ? 1920 : 1280 }, frameRate: { ideal: 30 } },
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  const v = $('#live'); if (!v) return stopStream();
+  v.srcObject = C.stream; v.classList.toggle('mirror', C.facing === 'user');
+  await v.play().catch(() => { });
+  const s = (C.stream.getVideoTracks()[0] || {}).getSettings ? C.stream.getVideoTracks()[0].getSettings() : {};
+  const info = $('#caminfo'); if (info) info.textContent = `${s.width || '?'}×${s.height || '?'} · ${C.facing === 'user' ? '前置' : '后置'}`;
+}
+function pageCam(el) {
+  const t = M.byId[route.arg];
+  if (!t) { location.hash = 'today'; return; }
+  const mime = pickMime();
+  el.innerHTML = `<div class="cam">
+    <video class="live" id="live" playsinline muted autoplay></video>
+    <div class="pr-top"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="ctime">0:00</span></div>
+    <div class="prompter" id="prompter"><div class="readline"></div><div class="fade-top"></div><div class="fade-bot"></div><div class="prompter-inner"></div></div>
+    <div class="pr-bar">
+      <div class="r"><span class="info" id="caminfo">正在打开摄像头…</span><span style="flex:1"></span><span class="info">字号</span>
+        <input type="range" min="16" max="40" step="1" value="${LS.get('camFont', 24)}" id="cfont" style="width:90px;accent-color:#C8A24A">
+        <span class="info">语速</span><input type="range" min="150" max="380" step="5" value="${P.cpm}" id="ccpm" style="width:90px;accent-color:#C8A24A"></div>
+      <div class="r" style="justify-content:space-between">
+        <button class="btn" id="cflip">⟲ ${C.facing === 'user' ? '换后置' : '换前置'}</button>
+        <button class="shoot" id="cshoot" aria-label="开始录"></button>
+        <button class="btn" id="cplay">▶ 滚屏</button>
+      </div>
+      <div class="info" style="text-align:center">画质约 1080p，存进相册要点一下。要 4K 用「开录·用相机」。录的时候别切出去。</div>
+    </div></div>`;
+  if (mime === null || !navigator.mediaDevices) { $('#caminfo').textContent = '这个浏览器不能在网页里录像，请用「开录·用相机」'; return; }
+  const pr = PR.p = new Prompter($('#prompter'), { fontKey: 'camFont' });
+  pr.setBlocks(promptBlocks(t));
+  pr.onchange = () => { $('#cplay').textContent = pr.playing ? '❚❚ 暂停' : '▶ 滚屏'; };
+  pr.ontap = () => pr.toggle();
+  $('#cplay').addEventListener('click', () => pr.toggle());
+  $('#cfont').addEventListener('input', e => { LS.set('camFont', +e.target.value); pr.relayout(); });
+  $('#ccpm').addEventListener('input', e => { P.cpm = +e.target.value; LS.set('cpm', P.cpm); });
+  $('#cflip').addEventListener('click', async () => {
+    if (C.rec && C.rec.state === 'recording') return toast('正在录，先停下', 'err');
+    C.facing = C.facing === 'user' ? 'environment' : 'user'; LS.set('facing', C.facing);
+    $('#cflip').textContent = '⟲ ' + (C.facing === 'user' ? '换后置' : '换前置');
+    try { await openCam(); } catch (err) { camErr(err); }
+  });
+  $('#cshoot').addEventListener('click', async () => {
+    if (C.rec && C.rec.state === 'recording') return camStop(t);
+    if (!C.stream) return toast('摄像头还没打开', 'err');
+    pr.pause(); pr.seek(0);
+    await countdown($('.cam'));
+    C.chunks = [];
+    try {
+      const hi = LS.get('camQ', '1080') !== '720';
+      C.rec = new MediaRecorder(C.stream, Object.assign(mime ? { mimeType: mime } : {}, { videoBitsPerSecond: hi ? 8e6 : 4e6, audioBitsPerSecond: 160000 }));
+    } catch (err) { return toast('开不了录像：' + err.message, 'err'); }
+    C.rec.ondataavailable = e => { if (e.data && e.data.size) C.chunks.push(e.data); };
+    C.rec.onstop = () => camReview(t);
+    C.rec.start(1000);
+    C.mark = await startMark(t, 'web');
+    C.t0 = Date.now();
+    $('#cshoot').classList.add('stop');
+    clearInterval(C.timer); C.timer = setInterval(() => { const x = $('#ctime'); if (x) x.innerHTML = `<span class="recdot"></span>${fmtSec((Date.now() - C.t0) / 1000)}`; }, 500);
+    pr.play();
+  });
+  openCam().catch(camErr);
+  wake(true);
+}
+function camErr(err) {
+  const x = $('#caminfo');
+  const why = err && err.name === 'NotAllowedError' ? '没给摄像头和麦克风权限：Safari 地址栏左边「大小」→ 网站设置 → 相机、麦克风选允许' : '摄像头打不开：' + (err && err.message || err);
+  if (x) x.textContent = why; else toast(why, 'err');
+}
+async function camStop() {
+  clearInterval(C.timer);
+  if (PR.p) PR.p.pause();
+  if (C.mark) { await endMark(C.mark.mk); }
+  try { C.rec.stop(); } catch (e) { }
+  const b = $('#cshoot'); if (b) b.classList.remove('stop');
+}
+function camReview(t) {
+  const type = (C.rec && C.rec.mimeType) || (C.chunks[0] && C.chunks[0].type) || 'video/mp4';
+  C.blob = new Blob(C.chunks, { type }); C.chunks = [];
+  if (C.url) URL.revokeObjectURL(C.url);
+  C.url = URL.createObjectURL(C.blob);
+  const mk = C.mark && C.mark.mk;
+  const ext = /mp4/.test(type) ? 'mp4' : 'webm';
+  const d = new Date(); const name = `${t.id}_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.${ext}`;
+  const box = document.createElement('div'); box.className = 'review';
+  box.innerHTML = `<div class="row" style="border:0;color:#fff"><b>${esc(coverOf(t))}</b><span class="muted small">${(C.blob.size / 1e6).toFixed(0)} MB · ${fmtSec((Date.now() - C.t0) / 1000)}</span></div>
+    <video src="${C.url}" controls playsinline></video>
+    <div class="btns"><button class="btn gold" id="rsave">存到相册</button></div>
+    <div class="btns"><button class="btn" id="rredo">重录</button><button class="btn" id="rdrop">不要了</button></div>
+    <div class="small" style="color:#9aa">存好以后，回去插线时会和相机录的一样拉到电脑上，按时间归到 ${esc(t.id)}。</div>`;
+  document.body.appendChild(box);
+  const done = () => { box.remove(); if (C.url) { URL.revokeObjectURL(C.url); C.url = ''; } C.blob = null; C.mark = null; };
+  $('#rsave', box).addEventListener('click', async () => {
+    const file = new File([C.blob], name, { type });
+    try {
+      if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: name }); toast('在弹出来的菜单里选「存储视频」就进相册了', 'ok'); }
+      else { const a = document.createElement('a'); a.href = C.url; a.download = name; a.click(); toast('已下载到「文件」App 的下载里', 'ok'); }
+    } catch (err) { if (err.name !== 'AbortError') toast('没存成：' + err.message, 'err'); }
+  });
+  $('#rredo', box).addEventListener('click', async () => { if (mk) await voidMark(mk); done(); toast('上一遍作废了，可以再录', 'ok'); });
+  $('#rdrop', box).addEventListener('click', async () => { if (!confirm('这一遍不要了？（视频没存的话就没了）')) return; if (mk) await voidMark(mk); done(); location.hash = 't/' + t.id; });
+}
+
+// ---------- 记录 ----------
+function pageLog(el) {
+  const ms = marksAll();
+  const byDay = {};
+  ms.forEach(m => { (byDay[dayOf(m.t0)] = byDay[dayOf(m.t0)] || []).push(m); });
+  const gh = A.data && A.data.gh;
+  const n = pendCount();
+  el.innerHTML = topBar('开录记录', `${ms.filter(m => !m.void).length} 次 · ${n ? n + ' 件待传' : '都传到电脑了'}`) + `<div class="wrap">
+    ${!gh || !gh.token ? `<div class="note">这些记录只存在这台${esc(devName())}上，给自己看。回家插线后，电脑听视频内容认是哪一条。（想让开录时间也传回电脑，在电脑工作台「手机看稿」页打开「开录传回电脑」。）</div>` : ''}
+    ${A.pushErr ? `<div class="note">${esc(A.pushErr)}</div>` : ''}
+    ${n && gh && gh.token ? `<button class="btn block" data-act="push" style="margin-bottom:12px">现在传 ${n} 件到电脑</button>` : ''}
+    ${Object.keys(byDay).sort().reverse().map(d => `<div class="card"><h2>${md2(d)} 周${wd(d)} <span class="n">${byDay[d].filter(m => !m.void).length} 次</span></h2><div class="marks">${byDay[d].map(markRow).join('')}</div></div>`).join('') || '<div class="card"><div class="empty">还没有。打开一条，点「开录」就会记在这里。</div></div>'}
+    <div class="small muted" style="padding:0 4px">「已进电脑」= Mac 已经按时间（或听内容）把视频归到这条了。「等插线拉视频」= 记录到了电脑，视频还在手机上：用线插到 Mac、解锁一下就自动拉。</div>
+  </div>`;
+}
+function pickTopic(title, cb) {
+  const d = today();
+  const near = allItems().filter(t => t.eff && t.eff >= addDays(d, -21) && t.eff <= addDays(d, 14)).sort((a, b) => (a.eff < b.eff ? -1 : 1));
+  const sh = $('#sheet');
+  sh.innerHTML = `<div class="box"><h3>${esc(title)}</h3><input class="search" id="pk-q" placeholder="搜编号或封面字">
+    <div class="pick" id="pk-list"></div><div class="btns"><button class="btn" data-act="sheetclose">取消</button></div></div>`;
+  sh.classList.remove('hidden');
+  const draw = () => {
+    const q = $('#pk-q').value.trim().toLowerCase();
+    const xs = (q ? allItems().filter(t => [t.id, t.cover, t.title].join(' ').toLowerCase().includes(q)) : near).slice(0, 60);
+    $('#pk-list').innerHTML = xs.map(t => `<div class="row" data-pick="${esc(t.id)}"><div class="d">${t.eff ? `<b>${md2(t.eff)}</b>` : '<b>备用</b>'}</div><div class="m"><div class="c">${esc(coverOf(t))}</div><div class="t">${esc(t.id)} · ${esc(t.title || '')}</div></div></div>`).join('');
+  };
+  $('#pk-q').addEventListener('input', draw);
+  $('#pk-list').addEventListener('click', e => { const r = e.target.closest('[data-pick]'); if (!r) return; closeSheet(); cb(M.byId[r.dataset.pick]); });
+  draw();
+}
+function fixSheet(mk) {
+  const m = marksAll().find(x => x.mk === mk); if (!m) return;
+  const sh = $('#sheet');
+  sh.innerHTML = `<div class="box"><h3>${md2(dayOf(m.t0))} ${hm(m.t0)} 这次开录</h3><div class="small muted">现在记的是 ${esc(m.label || m.id)}（${esc(m.id)}）</div>
+    <div class="btns" style="margin-top:14px"><button class="btn" data-act="mvoid" data-mk="${esc(mk)}">这次不算</button><button class="btn pri" data-act="mre" data-mk="${esc(mk)}">其实录的是别的题</button></div>
+    <div class="btns" style="margin-top:8px"><button class="btn" data-act="sheetclose">取消</button></div></div>`;
+  sh.classList.remove('hidden');
+}
+
+// ---------- 设置 ----------
+function pageSet(el) {
+  const gh = (A.data && A.data.gh) || {};
+  const shoot = A.data && A.data.shoot;
+  el.innerHTML = topBar('设置', '') + `<div class="wrap">
+    <div class="card"><h2>数据</h2>
+      <div class="small">电脑上更新于 ${esc(A.data && A.data.gen || '')}，${A.offline ? '现在没网，用的是存在这台设备上的一份' : '取自 ' + esc(A.via)}。</div>
+      <div class="small muted">开录记录：${gh.token ? '会自动传回电脑' + (pendCount() ? `，还有 ${pendCount()} 件没传` : '') : '只存在这台设备上（电脑那边没打开「开录传回电脑」）'}。</div>
+      <div class="btns" style="display:flex;gap:8px;margin:10px 0 4px"><button class="btn sm" data-act="refresh">立即刷新</button></div></div>
+    <div class="card"><h2>这台设备</h2>
+      <label class="small">名字（记录里分得清是手机还是平板录的）<input class="search" id="s-dev" value="${esc(devName())}"></label>
+      <label class="small">打开相机的快捷指令名（可选）<input class="search" id="s-sc" placeholder="比如：口播开相机" value="${esc(LS.get('shortcut', ''))}"></label>
+      <div class="small muted">填了以后点「开录·用相机」会顺手跑这个快捷指令。快捷指令里只放一个动作「打开相机」，模式选「视频」。不填也行：按手机侧面的相机控制键一样。</div></div>
+    <div class="card"><h2>边看边录</h2>
+      <div class="seg" style="margin-top:4px">${[['1080', '1080p'], ['720', '720p（省空间）']].map(([k, l]) => `<button data-q="${k}" class="${LS.get('camQ', '1080') === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <div class="small muted">网页能用的画质有限。要 4K、要接领夹麦的正式片，用「开录·用相机」。</div></div>
+    ${shoot ? `<details class="card md"><summary>拍摄要求（每次开拍前看一眼）</summary>${md(shoot)}</details>` : ''}
+    <div class="card"><h2>退出</h2><div class="small muted">删掉这台设备上存的看稿密码和文案（开录记录没传完的也会丢）。</div>
+      <button class="btn sm" data-act="logout" style="margin-top:8px">退出并清掉</button></div>
+    <div class="small muted" style="text-align:center;margin:10px 0">口播看稿 · 运营台手机版 v1（2026-12-07）</div>
+  </div>`;
+  $('#s-dev').addEventListener('change', e => { LS.set('dev', e.target.value.trim()); toast('记下了', 'ok'); });
+  $('#s-sc').addEventListener('change', e => { LS.set('shortcut', e.target.value.trim()); toast('记下了', 'ok'); });
+  $$('[data-q]', el).forEach(b => b.addEventListener('click', () => { LS.set('camQ', b.dataset.q); $$('[data-q]', el).forEach(x => x.classList.toggle('on', x === b)); }));
+}
+
+// ---------- 点击 ----------
+const ACT = {
+  rec: (e, d) => { const t = M.byId[d.id]; if (t) recWithCamera(t); },
+  penddone: () => pendFinish('done'),
+  pendvoid: () => pendFinish('void'),
+  pendp: () => closeSheet(),
+  sheetclose: () => closeSheet(),
+  push: () => pushEvents().then(() => render()),
+  refresh: () => refresh().then(() => toast(A.offline ? '没网，刷新不了' : '已是最新', A.offline ? 'err' : 'ok')),
+  mfix: (e, d) => fixSheet(d.mk),
+  mvoid: async (e, d) => { closeSheet(); await voidMark(d.mk); toast('这次不算了', 'ok'); render(); },
+  mre: (e, d) => { closeSheet(); pickTopic('其实录的是哪条？', async t => { if (!t) return; await fixMark(d.mk, t); toast(`改成 ${t.id} 了`, 'ok'); render(); }); },
+  logout: async () => {
+    const willLose = pendCount() && A.data && A.data.gh && A.data.gh.token;
+    if (willLose && !confirm(`还有 ${pendCount()} 件开录记录没传到电脑，退出就丢了。确定？`)) return;
+    if (!willLose && !confirm('退出并删掉这台设备上的密码和文案？')) return;
+    await KV.del('keys'); await KV.del('env'); await KV.del('events'); LS.del('pend');
+    A.K = null; A.data = null; A.events = []; A.pend = null; A.needPw = true; render();
+  },
+};
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-act]');
+  if (!el) { if (e.target.id === 'sheet' && !A.pend) closeSheet(); return; }
+  const f = ACT[el.dataset.act];
+  if (!f) return;
+  if (el.tagName !== 'A') e.preventDefault();
+  f(e, el.dataset);
+});
+
+boot();

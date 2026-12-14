@@ -508,9 +508,40 @@ function pageLock(el) {
   });
 }
 
+// ---------- 谁写的、谁改的（12-14 Mark 要所有地方都挂醒目小标签，和电脑工作台同一套判断） ----------
+//   读文案 history，从最后一次整篇改写（写初稿 / Gemini 改稿、重改、升级）算起；之后的「检查…写回」记「校」，其余记「改」
+const WHO_RE = [['Gemini', /gemini|agy|antigravity/i], ['Codex', /codex/i], ['Claude', /claude/i], ['Mark', /mark|本人/i]];
+function whoOfLine(s) {
+  let who = '', at = Infinity;
+  for (const [n, re] of WHO_RE) { const m = re.exec(s); if (m && m.index < at) { at = m.index; who = n; } }
+  return who || '其他';
+}
+function whoList(t) {
+  const sc = t && (t.kind === 'sub' ? M.scripts[t.refId] : M.scripts[t.id]);   // 跟读副条用的是主条的英文句，标主条的
+  if (!sc) return [];
+  const meta = sc.meta || {}, h = meta.history;
+  const list = Array.isArray(h) ? h.map(String).filter(Boolean) : h ? [String(h)] : [];
+  if (!list.length) return /gemini/i.test(meta.status || '') ? [{ who: 'Gemini', act: '改', tip: 'Gemini 改稿（没记来历）' }]
+    : [{ who: 'Claude', act: '写', tip: 'Claude 写的稿（没记来历）' }];
+  const review = s => /检查|校对|核对|审稿/.test(s);
+  const rewrite = s => !review(s) && /改稿|重改|升级|初稿|重写|写，|写$/.test(s);
+  let r = -1;
+  list.forEach((s, i) => { if (rewrite(s)) r = i; });
+  const out = [], add = (who, act, tip) => { if (!out.some(x => x.who === who && x.act === act)) out.push({ who, act, tip }); };
+  if (r >= 0) add(whoOfLine(list[r]), /改稿|重改|升级|重写/.test(list[r]) ? '改' : '写', list[r]);
+  list.slice(r + 1).forEach(s => add(whoOfLine(s), review(s) ? '校' : '改', s));
+  return out;
+}
+function whoTags(t, big) {
+  const ws = whoList(t);
+  if (!ws.length) return '';
+  return `<span class="who-tags${big ? ' big' : ''}">${ws.map((w, i) => `<span class="who-tag w-${esc(w.who.toLowerCase())}${i ? ' sub' : ''}" title="${esc(w.tip)}">${esc(w.who)} ${esc(w.act)}</span>`).join('')}</span>`;
+}
+
 // ---------- 列表行 ----------
-function chips(t) {
+function chips(t, noWho) {
   const c = [];
+  if (!noWho) c.push(whoTags(t));
   if (isRec(t)) c.push('<span class="chip ok">已进电脑</span>');
   else if (phoneRec(t)) {
     const ms = marksOf(t); const got = ms.some(m => m.n > 0);
@@ -605,9 +636,9 @@ function pageTopic(el) {
   const ms = marksAll().filter(m => m.id === t.id);
   const back = '#' + LS.get('lastList', 'today');
   el.innerHTML = topBar(`${t.id}${t.eff ? ' · ' + md2(t.eff) + ' 周' + wd(t.eff) : ' · 备用'}`, '', back) + `<div class="wrap">
-    <div class="head"><h1>${esc(t.title || coverOf(t))}</h1>
+    <div class="head"><h1>${esc(t.title || coverOf(t))}${whoTags(t, true)}</h1>
       <span class="cover">封面：${esc(coverOf(t))}${meta.cover_sub ? ' ／ ' + esc(meta.cover_sub) : ''}</span>
-      <div class="chips" style="margin-top:8px">${[t.cat, t.sub, t.level, t.material].filter(Boolean).map(x => `<span class="chip">${esc(x)}</span>`).join('')}<span class="chip">约 ${fmtSec(secs)}</span>${chips(t)}</div></div>
+      <div class="chips" style="margin-top:8px">${[t.cat, t.sub, t.level, t.material].filter(Boolean).map(x => `<span class="chip">${esc(x)}</span>`).join('')}<span class="chip">约 ${fmtSec(secs)}</span>${chips(t, true)}</div></div>
     <div class="acts">
       <a class="btn gold" href="#p/${esc(t.id)}"><span>▶</span>提词</a>
       <button class="btn red" data-act="rec" data-id="${esc(t.id)}"><span>●</span>开录·用相机</button>
@@ -686,7 +717,7 @@ function pagePrompt(el) {
   if (!t) { location.hash = 'today'; return; }
   const live = A.pend && A.pend.id === t.id;
   el.innerHTML = `<div class="pr">
-    <div class="pr-top"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="p-left"></span></div>
+    <div class="pr-top"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${whoTags(t)}${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="p-left"></span></div>
     <div class="prompter ${P.mirror ? 'mirror' : ''}" id="prompter"><div class="readline"></div><div class="fade-top"></div><div class="fade-bot"></div><div class="prompter-inner"></div></div>
     <div class="pr-bar">
       <div class="r">
@@ -761,7 +792,7 @@ function pageCam(el) {
   const mime = pickMime();
   el.innerHTML = `<div class="cam">
     <video class="live" id="live" playsinline muted autoplay></video>
-    <div class="pr-top"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="ctime">0:00</span></div>
+    <div class="pr-top"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${whoTags(t)}${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="ctime">0:00</span></div>
     <div class="prompter" id="prompter"><div class="readline"></div><div class="fade-top"></div><div class="fade-bot"></div><div class="prompter-inner"></div></div>
     <div class="pr-bar">
       <div class="r"><span class="info" id="caminfo">正在打开摄像头…</span><span style="flex:1"></span><span class="info">字号</span>
@@ -874,7 +905,7 @@ function pickTopic(title, cb) {
   const draw = () => {
     const q = $('#pk-q').value.trim().toLowerCase();
     const xs = (q ? allItems().filter(t => [t.id, t.cover, t.title].join(' ').toLowerCase().includes(q)) : near).slice(0, 60);
-    $('#pk-list').innerHTML = xs.map(t => `<div class="row" data-pick="${esc(t.id)}"><div class="d">${t.eff ? `<b>${md2(t.eff)}</b>` : '<b>备用</b>'}</div><div class="m"><div class="c">${esc(coverOf(t))}</div><div class="t">${esc(t.id)} · ${esc(t.title || '')}</div></div></div>`).join('');
+    $('#pk-list').innerHTML = xs.map(t => `<div class="row" data-pick="${esc(t.id)}"><div class="d">${t.eff ? `<b>${md2(t.eff)}</b>` : '<b>备用</b>'}</div><div class="m"><div class="c">${esc(coverOf(t))}${whoTags(t)}</div><div class="t">${esc(t.id)} · ${esc(t.title || '')}</div></div></div>`).join('');
   };
   $('#pk-q').addEventListener('input', draw);
   $('#pk-list').addEventListener('click', e => { const r = e.target.closest('[data-pick]'); if (!r) return; closeSheet(); cb(M.byId[r.dataset.pick]); });

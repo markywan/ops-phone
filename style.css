@@ -189,3 +189,16 @@ details summary { cursor: pointer; color: var(--navy); font-weight: 600; font-si
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   .acts { max-width: 520px; }
 }
+
+/* 谁写的、谁改的：醒目小标签（12-14，和电脑工作台同色）。主标签实心，后面的「校」「改」描边 */
+.who-tags { display: inline-flex; align-items: center; gap: 3px; vertical-align: middle; white-space: nowrap; }
+h1 .who-tags, .c .who-tags { margin-left: 6px; }
+.ttl .who-tags { margin-right: 6px; }
+.who-tag { --wc: #868e96; display: inline-block; font-size: 11px; font-weight: 700; line-height: 18px; padding: 0 6px; border-radius: 4px; background: var(--wc); color: #fff; letter-spacing: .2px; }
+.who-tag.sub { background: #fff; color: var(--wc); box-shadow: inset 0 0 0 1.5px var(--wc); }
+.who-tag.w-gemini { --wc: #d93025; }
+.who-tag.w-claude { --wc: #7048e8; }
+.who-tag.w-codex { --wc: #1971c2; }
+.who-tag.w-mark { --wc: #2b8a3e; }
+.who-tags.big .who-tag { font-size: 13px; line-height: 22px; padding: 0 8px; border-radius: 5px; }
+.pr-top .who-tag { font-size: 10px; line-height: 16px; }

@@ -1,6 +1,6 @@
 // 口播看稿：离线也能打开。网页文件先用存下的、后台再取新的；data.bin（加密的排期和文案）先取新的、取不到用存下的。
 // 改了网页文件就把 V 改一下，手机下次打开会换新的。
-const V = 'kb-2026-12-07c';
+const V = 'kb-2026-12-14a';
 const SHELL = ['./', 'index.html', 'app.js', 'style.css', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {

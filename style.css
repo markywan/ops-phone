@@ -137,7 +137,7 @@ details summary { cursor: pointer; color: var(--navy); font-weight: 600; font-si
 .pr-top .left { color: #8b919c; font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
 .prompter { position: relative; flex: 1; overflow: hidden; touch-action: none; }
 .prompter-inner { position: absolute; left: 0; right: 0; top: 0; padding: 0 max(5vw, calc((100% - 900px) / 2)); will-change: transform; }
-.prompter .pb { margin: 0; padding: .28em 0; opacity: .38; transition: opacity .25s; }
+.prompter .pb { margin: 0; padding: .28em 0; line-height: 1.38; opacity: .38; transition: opacity .25s; }
 .prompter .pb.cur { opacity: 1; }
 .prompter .pb.en { font-family: Georgia, "Times New Roman", serif; color: #ffd65c; }
 .prompter .pb.tr { color: #a9b4c2; font-size: .62em; padding-top: 0; }
@@ -149,6 +149,15 @@ details summary { cursor: pointer; color: var(--navy); font-weight: 600; font-si
 .prompter .fade-top { top: 0; background: linear-gradient(#0b0c0f, rgba(11,12,15,0)); }
 .prompter .fade-bot { bottom: 0; background: linear-gradient(rgba(11,12,15,0), #0b0c0f); }
 .prompter.mirror .prompter-inner { transform-origin: center; }
+/* 贴顶：只露几行，贴在屏幕最上面（靠近前置摄像头）；高度和宽度由提词器按「行数」「宽度」算好 */
+.prompter.strip { flex: none; align-self: center; width: var(--sw, 100%); }
+.prompter.strip .prompter-inner { padding: 0 14px; }
+.prompter.strip .fade-top, .prompter.strip .fade-bot { height: 14px; }
+.pr .prompter.strip { order: -1; margin-top: var(--safe-t); border-radius: 0 0 14px 14px; background: #000; }
+.pr .prompter.strip ~ .pr-bar { margin-top: auto; }
+.prompter .face { position: absolute; inset: 6px 0; background: center / contain no-repeat; opacity: .2; pointer-events: none; }
+.prompter .pst { position: absolute; right: 10px; bottom: 4px; z-index: 3; font-size: 11px; color: #8b919c; pointer-events: none; }
+.prompter .pst.on { color: #4cc97a; }
 .count { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font: 700 120px/1 -apple-system, sans-serif; color: #fff; z-index: 5; background: rgba(0,0,0,.35); pointer-events: none; }
 .pr-bar { flex: none; background: #121318; padding: 10px 12px calc(10px + var(--safe-b)); display: flex; flex-direction: column; gap: 8px; }
 .pr-bar .r { display: flex; gap: 8px; align-items: center; }
@@ -158,21 +167,31 @@ details summary { cursor: pointer; color: var(--navy); font-weight: 600; font-si
 .pr-bar label { display: flex; align-items: center; gap: 6px; font-size: 13px; color: #b9bec7; flex: 1; }
 .pr-bar input[type=range] { flex: 1; min-width: 60px; accent-color: var(--gold); }
 .pr-bar .more { display: flex; flex-direction: column; gap: 8px; }
-.pr-bar .v { width: 34px; text-align: right; font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: #8b919c; }
+.pr-bar .v { width: 40px; text-align: right; font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: #8b919c; }
+.pr-bar .lab { font-size: 13px; color: #b9bec7; flex: none; width: 56px; }
+.pr-bar .seg { flex: 1; margin: 0; background: #1b1d23; }
+.pr-bar .seg button { color: #aab0ba; padding: 7px 0; }
+.pr-bar .seg button.on { background: #314d6e; color: #fff; box-shadow: none; }
+.pr-bar .btn.sm { padding: 7px 10px; font-size: 13px; }
+.pr-bar .x { font-size: 22px; padding: 0 6px; color: #aaa; }
+.pr-bar .ttl { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #cfd3da; font-size: 14px; }
+.pr-bar .left { color: #c9cdd4; font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
 .recdot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--red); margin-right: 4px; animation: blink 1s infinite; }
 @keyframes blink { 50% { opacity: .2; } }
 
 /* 边看边录 */
-.cam { position: fixed; inset: 0; background: #000; }
+.cam { position: fixed; inset: 0; background: #000; color: #f4f4f6; }
 .cam video.live { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .cam video.live.mirror { transform: scaleX(-1); }
-.cam .prompter { position: absolute; left: 0; right: 0; top: calc(44px + var(--safe-t)); height: 36%; background: rgba(0,0,0,.55); }
+.cam .prompter { position: absolute; left: 50%; top: var(--safe-t); transform: translateX(-50%); height: 36%; background: rgba(0,0,0,.62); border-radius: 0 0 14px 14px; }
 .cam .prompter .pb { opacity: .62; text-shadow: 0 1px 3px rgba(0,0,0,.9); }
 .cam .prompter .pb.cur { opacity: 1; }
 .cam .prompter .fade-top { background: linear-gradient(rgba(0,0,0,.8), rgba(0,0,0,0)); }
 .cam .prompter .fade-bot { background: linear-gradient(rgba(0,0,0,0), rgba(0,0,0,.8)); }
-.cam .pr-top { position: absolute; left: 0; right: 0; top: 0; background: rgba(0,0,0,.45); }
-.cam .pr-bar { position: absolute; left: 0; right: 0; bottom: 0; background: rgba(10,10,12,.7); }
+.cam .pr-bar { position: absolute; left: 0; right: 0; bottom: 0; background: rgba(10,10,12,.7); max-height: 62%; overflow-y: auto; }
+.cam .shootrow { justify-content: space-between; }
+.cam .shootrow .side { flex: 1; display: flex; gap: 8px; }
+.cam .shootrow .side.right { justify-content: flex-end; }
 .cam .shoot { width: 72px; height: 72px; border-radius: 50%; border: 4px solid #fff; background: var(--red); flex: none; }
 .cam .shoot.stop { border-radius: 18px; width: 64px; height: 64px; margin: 4px; }
 .cam .info { font-size: 12px; color: #c9cdd4; }

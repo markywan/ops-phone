@@ -354,11 +354,58 @@ function units(b) {
 const estSeconds = (blocks, cpm) => blocks.reduce((a, b) => { const { u, pause } = units(b); return a + u / (BASE_CPM / 60) + pause; }, 0) * BASE_CPM / cpm;
 
 // ---------- 提词器（和工作台录制间的一样，改成手指拖、点一下停） ----------
-const P = { cpm: LS.get('cpm', 260), font: LS.get('pFont', isIPad() ? 46 : 30), mirror: LS.get('pMirror', false), readFrac: LS.get('pRead', 0.22), countdown: LS.get('pCount', true) };
+// 贴顶：只露几行、贴在屏幕最上面（前置摄像头就在那儿），看字的时候眼睛也差不多在看镜头。
+// 说话才滚：只听声音大小、不认字。你出声它就按语速往下滚，停下来想一想它也停。
+const P = { cpm: LS.get('cpm', 260), font: LS.get('pFont', isIPad() ? 46 : 30), mirror: LS.get('pMirror', false), readFrac: LS.get('pRead', 0.22), countdown: LS.get('pCount', true),
+  strip: LS.get('pStrip', false), lines: LS.get('pLines', 6), width: LS.get('pWidth', isIPad() ? 60 : 100), scroll: LS.get('pScroll', 'voice'), sens: LS.get('pSens', 'mid'), face: LS.get('pFace', 'off') };
+const LINE_H = 1.38;                                   // 提词行高（字号的倍数），算「露几行」用
+const SENS = { hi: 0.005, mid: 0.009, lo: 0.016 };     // 说话才滚：多大声算在说话（越小越灵）
+const FACE_SVG = 'data:image/svg+xml;utf8,' + encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'><g fill='none' stroke='white' stroke-width='3' stroke-linecap='round'><ellipse cx='100' cy='80' rx='36' ry='44'/><path d='M34 198c4-40 32-60 66-60s62 20 66 60'/><path d='M86 102q14 9 28 0'/></g><g fill='white'><circle cx='86' cy='76' r='4'/><circle cx='114' cy='76' r='4'/></g></svg>");
+class VoiceGate {
+  constructor() { this.ctx = null; this.an = null; this.src = null; this.stream = null; this.own = null; this.buf = null; this.level = 0; this.floor = 0.004; this.loudAt = -1e9; }
+  prime() {   // 要在点按钮的那一下同步调用：iPhone 上声音要用户点过才放行
+    try {
+      if (!this.ctx) { const AC = window.AudioContext || window.webkitAudioContext; if (AC) this.ctx = new AC(); }
+      if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume().catch(() => { });
+    } catch (e) { }
+    return this;
+  }
+  async attach(stream) {   // 有录像的流就听它；没有就单独要一下麦克风
+    this.prime();
+    if (!this.ctx) return this;
+    const s0 = stream && stream.getAudioTracks().length ? stream : null;
+    if (this.src && (s0 ? this.stream === s0 : this.own)) return this;
+    this.unhook();
+    let s = s0;
+    if (!s) { s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } }); this.own = s; }
+    this.stream = s;
+    this.an = this.ctx.createAnalyser(); this.an.fftSize = 1024;
+    this.src = this.ctx.createMediaStreamSource(s); this.src.connect(this.an);
+    this.buf = new Float32Array(this.an.fftSize);
+    return this;
+  }
+  sample(ms) {   // 现在算不算在说话
+    if (!this.an) return true;   // 麦克风没接上：照常滚
+    this.an.getFloatTimeDomainData(this.buf);
+    let s = 0; for (let i = 0; i < this.buf.length; i++) s += this.buf[i] * this.buf[i];
+    const rms = Math.sqrt(s / this.buf.length); this.level = rms;
+    this.floor = rms < this.floor ? this.floor * 0.95 + rms * 0.05 : Math.min(0.02, this.floor * 0.9997 + rms * 0.0003);   // 环境底噪：往下跟得快、往上跟得很慢
+    if (rms > Math.max(this.floor * 2.5, SENS[P.sens] || SENS.mid)) this.loudAt = ms;
+    return ms - this.loudAt < 700;   // 字和字之间、换气的短停顿不算停
+  }
+  unhook() {
+    try { if (this.src) this.src.disconnect(); } catch (e) { }
+    if (this.own) { this.own.getTracks().forEach(x => x.stop()); this.own = null; }
+    this.src = null; this.an = null; this.stream = null;
+  }
+  detach() { this.unhook(); if (this.ctx) { this.ctx.close().catch(() => { }); this.ctx = null; } }
+}
 class Prompter {
   constructor(box, opt = {}) {
     this.box = box; this.inner = $('.prompter-inner', box); this.v = 0; this.playing = false; this.marks = []; this.total = 0; this.last = 0; this.cur = -1;
     this.fontKey = opt.fontKey || 'font';
+    this.isStrip = opt.strip || (() => P.strip);
+    this.gate = null; this.voice = null;
     let y0 = null, y = null, t0 = 0, moved = 0;
     box.addEventListener('pointerdown', e => { y0 = y = e.clientY; t0 = Date.now(); moved = 0; try { box.setPointerCapture(e.pointerId); } catch (err) { } });
     box.addEventListener('pointermove', e => { if (y === null) return; moved = Math.max(moved, Math.abs(e.clientY - y0)); this.nudge(y - e.clientY); y = e.clientY; });
@@ -369,7 +416,8 @@ class Prompter {
     this.raf = requestAnimationFrame(loop);
   }
   get fontPx() { return this.fontKey === 'camFont' ? LS.get('camFont', 24) : P.font; }
-  destroy() { cancelAnimationFrame(this.raf); this.ro.disconnect(); }
+  get lineH() { return this.fontPx * LINE_H; }
+  destroy() { cancelAnimationFrame(this.raf); this.ro.disconnect(); if (this.gate) { this.gate.detach(); this.gate = null; } }
   setBlocks(blocks) {
     this.blocks = blocks;
     this.inner.style.fontSize = this.fontPx + 'px';
@@ -380,7 +428,12 @@ class Prompter {
   relayout() {
     if (!this.blocks) return;
     const keep = this.total ? this.v / this.total : 0;
+    const strip = this.isStrip();
     this.inner.style.fontSize = this.fontPx + 'px';
+    this.box.classList.toggle('strip', strip);
+    this.box.style.setProperty('--sw', (strip ? P.width : 100) + '%');
+    const h = strip ? Math.round(P.lines * this.lineH + this.fontPx * 0.5) + 'px' : '';
+    if (this.box.style.height !== h) this.box.style.height = h;
     let t = 0;
     this.marks = $$('.pb', this.inner).map((el, i) => {
       const { u, pause } = units(this.blocks[i]);
@@ -401,13 +454,16 @@ class Prompter {
   step(ts) {
     const dt = this.last ? Math.min(0.1, (ts - this.last) / 1000) : 0; this.last = ts;
     if (this.playing) {
+      const go = P.scroll !== 'voice' || !this.gate || this.gate.sample(ts);
+      if (go !== this.voice) { this.voice = go; this.onvoice && this.onvoice(go); }
+      if (!go) return;
       this.v = Math.min(this.total, this.v + dt * P.cpm / BASE_CPM);
       if (this.v >= this.total) { this.playing = false; this.onchange && this.onchange(); }
       this.render();
     }
   }
   render() {
-    const y = this.box.clientHeight * (this.fontKey === 'camFont' ? 0.3 : P.readFrac);
+    const y = this.isStrip() ? this.lineH * 1.25 : this.box.clientHeight * (this.fontKey === 'camFont' ? 0.3 : P.readFrac);
     const pos = this.posAt(this.v);
     this.inner.style.transform = `translateY(${y - pos}px)` + (P.mirror && this.fontKey !== 'camFont' ? ' scaleX(-1)' : '');
     const rl = $('.readline', this.box); if (rl) rl.style.top = y + 'px';
@@ -417,10 +473,88 @@ class Prompter {
   }
   nudge(px) { this.v = Math.max(0, Math.min(this.total, this.vAt(this.posAt(this.v) + px))); this.render(); }
   seek(v) { this.v = v; this.render(); }
-  play() { if (this.v >= this.total) this.v = 0; this.playing = true; this.onchange && this.onchange(); }
-  pause() { this.playing = false; this.onchange && this.onchange(); }
+  play() { if (this.v >= this.total) this.v = 0; this.playing = true; this.voice = null; this.onchange && this.onchange(); }
+  pause() { this.playing = false; this.voice = null; this.onchange && this.onchange(); }
   toggle() { this.playing ? this.pause() : this.play(); }
   left() { return (this.total - this.v) * BASE_CPM / P.cpm; }
+}
+// 开始滚：说话才滚就先接上麦克风（接不上就按匀速滚）。prime 要在点击里同步调用，所以拆成两步。
+function primeGate(pr) { if (P.scroll !== 'voice') return; (pr.gate || (pr.gate = new VoiceGate())).prime(); }
+async function startPlay(pr, stream) {
+  if (P.scroll === 'voice') {
+    try { await (pr.gate || (pr.gate = new VoiceGate())).attach(stream || null); }
+    catch (err) { toast('没拿到麦克风，先按匀速滚。' + (err && err.name === 'NotAllowedError' ? '要在浏览器设置里允许麦克风' : ''), 'err'); P.scroll = 'auto'; LS.set('pScroll', 'auto'); }
+  }
+  pr.play();
+}
+function voiceStat(pr) {
+  const x = $('.pst', pr.box); if (!x) return;
+  const txt = !pr.playing ? '' : P.scroll !== 'voice' ? '匀速' : pr.voice ? '● 在听' : '○ 等你开口';
+  x.textContent = txt; x.classList.toggle('on', !!(pr.playing && P.scroll === 'voice' && pr.voice));
+}
+async function applyFace(box) {
+  const f = box && $('.face', box); if (!f) return;
+  const src = P.face === 'outline' ? FACE_SVG : P.face === 'photo' ? ((await KV.get('facePhoto')) || FACE_SVG) : '';
+  f.style.backgroundImage = src ? `url("${src}")` : '';
+  f.classList.toggle('hidden', !src);
+}
+function pickFacePhoto(cb) {   // 自己挑一张人脸照片，压小了存在这台设备上，不上传
+  const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*';
+  inp.addEventListener('change', () => {
+    const f = inp.files && inp.files[0]; if (!f) return;
+    const url = URL.createObjectURL(f), img = new Image();
+    img.onload = async () => {
+      const k = Math.min(1, 360 / Math.max(img.width, img.height));
+      const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); URL.revokeObjectURL(url);
+      await KV.set('facePhoto', c.toDataURL('image/jpeg', 0.82)); cb && cb();
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); toast('这张图打不开，换一张', 'err'); };
+    img.src = url;
+  });
+  inp.click();
+}
+// 提词设置（提词页和边看边录共用）
+function promptSettings(kind) {
+  const cam = kind === 'cam', fk = cam ? LS.get('camFont', 24) : P.font;
+  const seg = (id, cur, opts) => `<div class="seg" id="${id}">${opts.map(([v, l]) => `<button data-v="${v}" class="${String(cur) === v ? 'on' : ''}">${l}</button>`).join('')}</div>`;
+  const so = cam ? '' : ` so${P.strip ? '' : ' hidden'}`;
+  return `<div class="r"><label>字号 <input type="range" min="${cam ? 16 : 20}" max="${cam ? 48 : 84}" step="1" value="${fk}" id="sfont"><span class="v" id="sfont-v">${fk}</span></label></div>
+    ${cam ? '' : `<div class="r"><span class="lab">位置</span>${seg('sstrip', P.strip ? '1' : '0', [['1', '贴顶几行'], ['0', '整屏']])}</div>`}
+    <div class="r${so}"><label>行数 <input type="range" min="3" max="10" step="1" value="${P.lines}" id="slines"><span class="v" id="slines-v">${P.lines}</span></label></div>
+    <div class="r${so}"><label>宽度 <input type="range" min="40" max="100" step="5" value="${P.width}" id="swidth"><span class="v" id="swidth-v">${P.width}%</span></label></div>
+    <div class="r"><span class="lab">滚法</span>${seg('sscroll', P.scroll, [['voice', '说话才滚'], ['auto', '匀速']])}</div>
+    <div class="r"><label>语速 <input type="range" min="150" max="380" step="5" value="${P.cpm}" id="scpm"><span class="v" id="scpm-v">${P.cpm}</span></label></div>
+    <div class="r"><span class="lab">灵敏度</span>${seg('ssens', P.sens, [['hi', '高'], ['mid', '中'], ['lo', '低']])}</div>
+    <div class="r"><span class="lab">听众头像</span>${seg('sface', P.face, [['off', '关'], ['outline', '剪影'], ['photo', '照片']])}<button class="btn sm" id="sfacepick">换照片</button></div>
+    ${cam ? `<div class="r"><span class="lab">画质</span>${seg('sq', LS.get('camQ', '4k'), [['4k', '4K'], ['1080', '1080p'], ['720', '720p']])}</div>`
+      : `<div class="r"><button class="btn sm ${P.readFrac < 0.3 ? 'on' : ''}" id="pread" style="flex:1">${P.readFrac < 0.3 ? '整屏时读上面' : '整屏时读中间'}</button>
+        <button class="btn sm ${P.mirror ? 'on' : ''}" id="pmirror" style="flex:1">镜像（提词镜用）</button>
+        <button class="btn sm ${P.countdown ? 'on' : ''}" id="pcount" style="flex:1">倒数 3 秒</button></div>`}`;
+}
+function bindPromptSettings(root, pr, kind, getStream) {
+  const cam = kind === 'cam';
+  const on = (id, ev, fn) => { const x = $('#' + id, root); if (x) x.addEventListener(ev, fn); };
+  const pick = (id, v) => { const s = $('#' + id, root); if (s) $$('button', s).forEach(x => x.classList.toggle('on', x.dataset.v === v)); };
+  const seg = (id, fn) => on(id, 'click', e => { const b = e.target.closest('button[data-v]'); if (!b) return; pick(id, b.dataset.v); fn(b.dataset.v); });
+  on('sfont', 'input', e => { const v = +e.target.value; if (cam) LS.set('camFont', v); else { P.font = v; LS.set('pFont', v); } $('#sfont-v', root).textContent = v; pr.relayout(); });
+  seg('sstrip', v => { P.strip = v === '1'; LS.set('pStrip', P.strip); $$('.so', root).forEach(x => x.classList.toggle('hidden', !P.strip)); pr.relayout(); });
+  on('slines', 'input', e => { P.lines = +e.target.value; LS.set('pLines', P.lines); $('#slines-v', root).textContent = P.lines; pr.relayout(); });
+  on('swidth', 'input', e => { P.width = +e.target.value; LS.set('pWidth', P.width); $('#swidth-v', root).textContent = P.width + '%'; pr.relayout(); });
+  seg('sscroll', v => {
+    P.scroll = v; LS.set('pScroll', v);
+    if (v === 'voice' && pr.playing) { primeGate(pr); startPlay(pr, getStream && getStream()); }
+    voiceStat(pr);
+  });
+  on('scpm', 'input', e => { P.cpm = +e.target.value; LS.set('cpm', P.cpm); $('#scpm-v', root).textContent = P.cpm; pr.render(); });
+  seg('ssens', v => { P.sens = v; LS.set('pSens', v); });
+  const setFace = v => { P.face = v; LS.set('pFace', v); pick('sface', v); applyFace(pr.box); };
+  seg('sface', v => { if (v !== 'photo') return setFace(v); KV.get('facePhoto').then(x => x ? setFace('photo') : pickFacePhoto(() => setFace('photo'))); });
+  on('sfacepick', 'click', () => pickFacePhoto(() => setFace('photo')));
+  seg('sq', v => { LS.set('camQ', v); if (!(C.rec && C.rec.state === 'recording')) openCam().catch(camErr); });
+  on('pread', 'click', e => { P.readFrac = P.readFrac < 0.3 ? 0.4 : 0.22; LS.set('pRead', P.readFrac); e.target.textContent = P.readFrac < 0.3 ? '整屏时读上面' : '整屏时读中间'; e.target.classList.toggle('on', P.readFrac < 0.3); pr.render(); });
+  on('pmirror', 'click', e => { P.mirror = !P.mirror; LS.set('pMirror', P.mirror); e.target.classList.toggle('on', P.mirror); pr.render(); });
+  on('pcount', 'click', e => { P.countdown = !P.countdown; LS.set('pCount', P.countdown); e.target.classList.toggle('on', P.countdown); });
 }
 let WL = null;
 async function wake(on) {
@@ -581,7 +715,7 @@ function pageToday(el) {
       <div class="k">今天排的</div>
       <a href="#t/${esc(main.id)}" data-list="today" class="row-link"><div class="c">${esc(coverOf(main))}</div><div class="t">${esc(main.title || '')}</div></a>
       <div class="chips" style="margin-top:6px"><span class="chip">${esc(main.id)}</span>${chips(main)}</div>
-      <div class="btns"><a class="btn gold" href="#p/${esc(main.id)}">▶ 提词</a><button class="btn ghost" data-act="rec" data-id="${esc(main.id)}">● 开录</button><a class="btn ghost" href="#t/${esc(main.id)}">看文案</a></div>
+      <div class="btns"><a class="btn gold" href="#cam/${esc(main.id)}">◎ 边看边录</a><a class="btn ghost" href="#p/${esc(main.id)}">▶ 提词</a><button class="btn ghost" data-act="rec" data-id="${esc(main.id)}">● 开录</button><a class="btn ghost" href="#t/${esc(main.id)}">文案</a></div>
     </div>` : `<div class="card"><div class="empty">今天没排口播。${day && day.node ? esc(day.node) : ''}</div></div>`}
     ${todays.filter(t => t !== main).length ? `<div class="card"><h2>今天还有</h2>${todays.filter(t => t !== main).map(t => row(t, 'today')).join('')}</div>` : ''}
     ${day && day.node && main ? `<div class="note">📌 ${esc(day.node)}</div>` : ''}
@@ -640,9 +774,9 @@ function pageTopic(el) {
       <span class="cover">封面：${esc(coverOf(t))}${meta.cover_sub ? ' ／ ' + esc(meta.cover_sub) : ''}</span>
       <div class="chips" style="margin-top:8px">${[t.cat, t.sub, t.level, t.material].filter(Boolean).map(x => `<span class="chip">${esc(x)}</span>`).join('')}<span class="chip">约 ${fmtSec(secs)}</span>${chips(t, true)}</div></div>
     <div class="acts">
-      <a class="btn gold" href="#p/${esc(t.id)}"><span>▶</span>提词</a>
+      <a class="btn gold" href="#cam/${esc(t.id)}"><span>◎</span>边看边录</a>
+      <a class="btn pri" href="#p/${esc(t.id)}"><span>▶</span>提词</a>
       <button class="btn red" data-act="rec" data-id="${esc(t.id)}"><span>●</span>开录·用相机</button>
-      <a class="btn pri" href="#cam/${esc(t.id)}"><span>◎</span>边看边录</a>
     </div>
     ${meta.notes ? `<div class="note">📌 录前提醒：${inline(meta.notes)}</div>` : ''}
     ${keys.length || wrong ? `<div class="keys"><div class="k">这条要教的英文</div>
@@ -718,7 +852,7 @@ function pagePrompt(el) {
   const live = A.pend && A.pend.id === t.id;
   el.innerHTML = `<div class="pr">
     <div class="pr-top"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${whoTags(t)}${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="p-left"></span></div>
-    <div class="prompter ${P.mirror ? 'mirror' : ''}" id="prompter"><div class="readline"></div><div class="fade-top"></div><div class="fade-bot"></div><div class="prompter-inner"></div></div>
+    <div class="prompter ${P.mirror ? 'mirror' : ''}" id="prompter"><div class="face hidden"></div><div class="readline"></div><div class="fade-top"></div><div class="fade-bot"></div><div class="prompter-inner"></div><div class="pst"></div></div>
     <div class="pr-bar">
       <div class="r">
         <button class="btn" id="pplay" style="flex:1">▶ 滚屏</button>
@@ -726,43 +860,36 @@ function pagePrompt(el) {
         ${live ? `<button class="btn red" id="pdone" style="flex:1.3">■ 录完了</button>` : `<button class="btn red" id="prec" style="flex:1.3">● 开录并滚屏</button>`}
         <button class="btn" id="pmore">⋯</button>
       </div>
-      <div class="more ${LS.get('pMore', false) ? '' : 'hidden'}" id="more1">
-        <div class="r"><label>语速 <input type="range" min="150" max="380" step="5" value="${P.cpm}" id="cpm"><span class="v" id="cpm-v">${P.cpm}</span></label></div>
-        <div class="r"><label>字号 <input type="range" min="20" max="84" step="2" value="${P.font}" id="pfont"><span class="v" id="pfont-v">${P.font}</span></label></div>
-        <div class="r"><button class="btn sm ${P.readFrac < 0.3 ? 'on' : ''}" id="pread" style="flex:1">${P.readFrac < 0.3 ? '读的位置：上面' : '读的位置：中间'}</button>
-          <button class="btn sm ${P.mirror ? 'on' : ''}" id="pmirror" style="flex:1">镜像（提词镜用）</button>
-          <button class="btn sm ${P.countdown ? 'on' : ''}" id="pcount" style="flex:1">倒数 3 秒</button></div>
-      </div>
+      <div class="more ${LS.get('pMore', false) ? '' : 'hidden'}" id="more1">${promptSettings('p')}</div>
     </div></div>`;
   const pr = PR.p = new Prompter($('#prompter'));
-  pr.setBlocks(promptBlocks(t));
+  pr.setBlocks(promptBlocks(t)); applyFace(pr.box);
   const btn = $('#pplay');
-  pr.onchange = () => { btn.textContent = pr.playing ? '❚❚ 暂停' : '▶ 滚屏'; };
+  pr.onchange = () => { btn.textContent = pr.playing ? '❚❚ 暂停' : '▶ 滚屏'; voiceStat(pr); };
+  pr.onvoice = () => voiceStat(pr);
   pr.ontick = () => { const x = $('#p-left'); if (x) x.textContent = `剩 ${fmtSec(pr.left())}`; };
-  pr.ontap = () => pr.toggle();
-  btn.addEventListener('click', async () => { if (pr.playing) return pr.pause(); if (pr.v <= 0.01) await countdown($('#prompter')); pr.play(); });
+  const go = async () => { if (pr.playing) return pr.pause(); primeGate(pr); if (pr.v <= 0.01) await countdown($('#prompter')); await startPlay(pr); };
+  pr.ontap = go;
+  btn.addEventListener('click', go);
   $('#ptop').addEventListener('click', () => { pr.pause(); pr.seek(0); });
   const rec = $('#prec');
   if (rec) rec.addEventListener('click', async () => {
+    primeGate(pr);
     const m = await startMark(t, 'cam'); A.pend = m; LS.set('pend', m);
     rec.outerHTML = `<button class="btn red" id="pdone" style="flex:1.3">■ 录完了</button>`;
     bindDone();
-    pr.pause(); pr.seek(0); await countdown($('#prompter')); pr.play();
+    pr.pause(); pr.seek(0); await countdown($('#prompter')); await startPlay(pr);
     toast(`${hm(m.t0)} 记下开录 ${t.id}`, 'ok');
   });
   const bindDone = () => { const d = $('#pdone'); if (d) d.addEventListener('click', async () => { pr.pause(); await pendFinish('done'); }); };
   bindDone();
   $('#pmore').addEventListener('click', () => { const on = !LS.get('pMore', false); LS.set('pMore', on); $('#more1').classList.toggle('hidden', !on); requestAnimationFrame(() => pr.relayout()); });
-  $('#cpm').addEventListener('input', e => { P.cpm = +e.target.value; $('#cpm-v').textContent = P.cpm; LS.set('cpm', P.cpm); pr.render(); });
-  $('#pfont').addEventListener('input', e => { P.font = +e.target.value; $('#pfont-v').textContent = P.font; LS.set('pFont', P.font); pr.relayout(); });
-  $('#pread').addEventListener('click', e => { P.readFrac = P.readFrac < 0.3 ? 0.4 : 0.22; LS.set('pRead', P.readFrac); e.target.textContent = P.readFrac < 0.3 ? '读的位置：上面' : '读的位置：中间'; e.target.classList.toggle('on', P.readFrac < 0.3); pr.render(); });
-  $('#pmirror').addEventListener('click', e => { P.mirror = !P.mirror; LS.set('pMirror', P.mirror); e.target.classList.toggle('on', P.mirror); pr.render(); });
-  $('#pcount').addEventListener('click', e => { P.countdown = !P.countdown; LS.set('pCount', P.countdown); e.target.classList.toggle('on', P.countdown); });
+  bindPromptSettings($('#more1'), pr, 'p');
   wake(true);
 }
 
-// ---------- 边看边录（网页里用摄像头录，字浮在画面上） ----------
-const C = { stream: null, rec: null, chunks: [], facing: LS.get('facing', 'user'), mark: null, t0: 0, timer: null, blob: null, url: '' };
+// ---------- 边看边录（网页里用摄像头录；提词贴在屏幕最上面、靠近前置摄像头，字不会录进视频） ----------
+const C = { stream: null, rec: null, chunks: [], facing: LS.get('facing', 'user'), mark: null, t0: 0, timer: null, blob: null, url: '', bps: 10e6, land: null, rotT: 0 };
 function pickMime() {
   if (!window.MediaRecorder) return null;
   for (const m of ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'])
@@ -770,21 +897,34 @@ function pickMime() {
   return '';
 }
 function stopStream() { if (C.stream) { C.stream.getTracks().forEach(x => x.stop()); C.stream = null; } }
+const camRecording = () => !!(C.rec && C.rec.state === 'recording');
 function camClose() {
-  if (C.rec && C.rec.state === 'recording') { try { C.rec.stop(); } catch (e) { } }
+  if (camRecording()) { try { C.rec.stop(); } catch (e) { } }
   clearInterval(C.timer); stopStream();
+  window.removeEventListener('resize', camRotate);
+}
+function camRotate() {   // 转了屏（横竖换了）：没在录就按新方向重开摄像头
+  clearTimeout(C.rotT);
+  C.rotT = setTimeout(() => { if (route.name === 'cam' && !camRecording() && (innerWidth > innerHeight) !== C.land) openCam().catch(camErr); }, 700);
 }
 async function openCam() {
   stopStream();
-  const hi = LS.get('camQ', '1080') !== '720';
+  const q = LS.get('camQ', '4k');
+  const long = q === '720' ? 1280 : q === '1080' ? 1920 : 3840, short = q === '720' ? 720 : q === '1080' ? 1080 : 2160;
+  C.land = innerWidth > innerHeight;
   C.stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: C.facing, width: { ideal: hi ? 1080 : 720 }, height: { ideal: hi ? 1920 : 1280 }, frameRate: { ideal: 30 } },
+    video: { facingMode: C.facing, width: { ideal: C.land ? long : short }, height: { ideal: C.land ? short : long }, frameRate: { ideal: 30 } },
     audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  if (PR.p && PR.p.gate) PR.p.gate.unhook();   // 换了摄像头：下次滚屏重新接上新的麦克风
   const v = $('#live'); if (!v) return stopStream();
   v.srcObject = C.stream; v.classList.toggle('mirror', C.facing === 'user');
   await v.play().catch(() => { });
-  const s = (C.stream.getVideoTracks()[0] || {}).getSettings ? C.stream.getVideoTracks()[0].getSettings() : {};
-  const info = $('#caminfo'); if (info) info.textContent = `${s.width || '?'}×${s.height || '?'} · ${C.facing === 'user' ? '前置' : '后置'}`;
+  const tr = C.stream.getVideoTracks()[0];
+  const s = tr && tr.getSettings ? tr.getSettings() : {};
+  const px = (s.width || 1080) * (s.height || 1920);
+  C.bps = px >= 3840 * 2160 * 0.9 ? 24e6 : px >= 1920 * 1080 * 0.9 ? 10e6 : 5e6;
+  const less = q === '4k' && Math.max(s.width || 0, s.height || 0) < 3800 ? '（这台设备网页里最高只给到这些）' : '';
+  const info = $('#caminfo'); if (info) info.textContent = `${s.width || '?'}×${s.height || '?'} · ${C.facing === 'user' ? '前置' : '后置'}${less} · 字只在屏幕上，不会录进视频`;
 }
 function pageCam(el) {
   const t = M.byId[route.arg];
@@ -792,42 +932,43 @@ function pageCam(el) {
   const mime = pickMime();
   el.innerHTML = `<div class="cam">
     <video class="live" id="live" playsinline muted autoplay></video>
-    <div class="pr-top"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${whoTags(t)}${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="ctime">0:00</span></div>
-    <div class="prompter" id="prompter"><div class="readline"></div><div class="fade-top"></div><div class="fade-bot"></div><div class="prompter-inner"></div></div>
+    <div class="prompter" id="prompter"><div class="face hidden"></div><div class="readline"></div><div class="fade-top"></div><div class="fade-bot"></div><div class="prompter-inner"></div><div class="pst"></div></div>
     <div class="pr-bar">
-      <div class="r"><span class="info" id="caminfo">正在打开摄像头…</span><span style="flex:1"></span><span class="info">字号</span>
-        <input type="range" min="16" max="40" step="1" value="${LS.get('camFont', 24)}" id="cfont" style="width:90px;accent-color:#C8A24A">
-        <span class="info">语速</span><input type="range" min="150" max="380" step="5" value="${P.cpm}" id="ccpm" style="width:90px;accent-color:#C8A24A"></div>
-      <div class="r" style="justify-content:space-between">
-        <button class="btn" id="cflip">⟲ ${C.facing === 'user' ? '换后置' : '换前置'}</button>
+      <div class="r"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${whoTags(t)}${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="ctime">0:00</span></div>
+      <div class="more ${LS.get('camMore', false) ? '' : 'hidden'}" id="cmore">${promptSettings('cam')}</div>
+      <div class="r shootrow">
+        <div class="side"><button class="btn" id="cflip">⟲ ${C.facing === 'user' ? '后置' : '前置'}</button><button class="btn" id="cmorebtn">⋯</button></div>
         <button class="shoot" id="cshoot" aria-label="开始录"></button>
-        <button class="btn" id="cplay">▶ 滚屏</button>
+        <div class="side right"><button class="btn" id="cplay">▶ 滚屏</button></div>
       </div>
-      <div class="info" style="text-align:center">画质约 1080p，存进相册要点一下。要 4K 用「开录·用相机」。录的时候别切出去。</div>
+      <div class="info" id="caminfo" style="text-align:center">正在打开摄像头…</div>
     </div></div>`;
   if (mime === null || !navigator.mediaDevices) { $('#caminfo').textContent = '这个浏览器不能在网页里录像，请用「开录·用相机」'; return; }
-  const pr = PR.p = new Prompter($('#prompter'), { fontKey: 'camFont' });
-  pr.setBlocks(promptBlocks(t));
-  pr.onchange = () => { $('#cplay').textContent = pr.playing ? '❚❚ 暂停' : '▶ 滚屏'; };
-  pr.ontap = () => pr.toggle();
-  $('#cplay').addEventListener('click', () => pr.toggle());
-  $('#cfont').addEventListener('input', e => { LS.set('camFont', +e.target.value); pr.relayout(); });
-  $('#ccpm').addEventListener('input', e => { P.cpm = +e.target.value; LS.set('cpm', P.cpm); });
+  const pr = PR.p = new Prompter($('#prompter'), { fontKey: 'camFont', strip: () => true });
+  pr.setBlocks(promptBlocks(t)); applyFace(pr.box);
+  pr.onchange = () => { $('#cplay').textContent = pr.playing ? '❚❚ 暂停' : '▶ 滚屏'; voiceStat(pr); };
+  pr.onvoice = () => voiceStat(pr);
+  const go = async () => { if (pr.playing) return pr.pause(); primeGate(pr); await startPlay(pr, C.stream); };
+  pr.ontap = go;
+  $('#cplay').addEventListener('click', go);
+  bindPromptSettings($('#cmore'), pr, 'cam', () => C.stream);
+  $('#cmorebtn').addEventListener('click', () => { const on = !LS.get('camMore', false); LS.set('camMore', on); $('#cmore').classList.toggle('hidden', !on); });
   $('#cflip').addEventListener('click', async () => {
-    if (C.rec && C.rec.state === 'recording') return toast('正在录，先停下', 'err');
+    if (camRecording()) return toast('正在录，先停下', 'err');
     C.facing = C.facing === 'user' ? 'environment' : 'user'; LS.set('facing', C.facing);
-    $('#cflip').textContent = '⟲ ' + (C.facing === 'user' ? '换后置' : '换前置');
+    $('#cflip').textContent = '⟲ ' + (C.facing === 'user' ? '后置' : '前置');
     try { await openCam(); } catch (err) { camErr(err); }
   });
   $('#cshoot').addEventListener('click', async () => {
-    if (C.rec && C.rec.state === 'recording') return camStop(t);
+    if (camRecording()) return camStop(t);
     if (!C.stream) return toast('摄像头还没打开', 'err');
+    primeGate(pr);
     pr.pause(); pr.seek(0);
+    $('#cmore').classList.add('hidden');   // 录的时候把设置收起来，少挡画面
     await countdown($('.cam'));
     C.chunks = [];
     try {
-      const hi = LS.get('camQ', '1080') !== '720';
-      C.rec = new MediaRecorder(C.stream, Object.assign(mime ? { mimeType: mime } : {}, { videoBitsPerSecond: hi ? 8e6 : 4e6, audioBitsPerSecond: 160000 }));
+      C.rec = new MediaRecorder(C.stream, Object.assign(mime ? { mimeType: mime } : {}, { videoBitsPerSecond: C.bps, audioBitsPerSecond: 160000 }));
     } catch (err) { return toast('开不了录像：' + err.message, 'err'); }
     C.rec.ondataavailable = e => { if (e.data && e.data.size) C.chunks.push(e.data); };
     C.rec.onstop = () => camReview(t);
@@ -836,8 +977,9 @@ function pageCam(el) {
     C.t0 = Date.now();
     $('#cshoot').classList.add('stop');
     clearInterval(C.timer); C.timer = setInterval(() => { const x = $('#ctime'); if (x) x.innerHTML = `<span class="recdot"></span>${fmtSec((Date.now() - C.t0) / 1000)}`; }, 500);
-    pr.play();
+    await startPlay(pr, C.stream);
   });
+  window.addEventListener('resize', camRotate);
   openCam().catch(camErr);
   wake(true);
 }
@@ -852,6 +994,7 @@ async function camStop() {
   if (C.mark) { await endMark(C.mark.mk); }
   try { C.rec.stop(); } catch (e) { }
   const b = $('#cshoot'); if (b) b.classList.remove('stop');
+  const m = $('#cmore'); if (m) m.classList.toggle('hidden', !LS.get('camMore', false));
 }
 function camReview(t) {
   const type = (C.rec && C.rec.mimeType) || (C.chunks[0] && C.chunks[0].type) || 'video/mp4';
@@ -934,8 +1077,8 @@ function pageSet(el) {
       <label class="small">打开相机的快捷指令名（可选）<input class="search" id="s-sc" placeholder="比如：口播开相机" value="${esc(LS.get('shortcut', ''))}"></label>
       <div class="small muted">填了以后点「开录·用相机」会顺手跑这个快捷指令。快捷指令里只放一个动作「打开相机」，模式选「视频」。不填也行：按手机侧面的相机控制键一样。</div></div>
     <div class="card"><h2>边看边录</h2>
-      <div class="seg" style="margin-top:4px">${[['1080', '1080p'], ['720', '720p（省空间）']].map(([k, l]) => `<button data-q="${k}" class="${LS.get('camQ', '1080') === k ? 'on' : ''}">${l}</button>`).join('')}</div>
-      <div class="small muted">网页能用的画质有限。要 4K、要接领夹麦的正式片，用「开录·用相机」。</div></div>
+      <div class="seg" style="margin-top:4px">${[['4k', '4K（设备给多少用多少）'], ['1080', '1080p'], ['720', '720p（省空间）']].map(([k, l]) => `<button data-q="${k}" class="${LS.get('camQ', '4k') === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <div class="small muted">网页里直接录：提词贴在屏幕最上面、靠近前置摄像头，露几行、宽多宽、说话才滚、听众头像都在录制页「⋯」里调。4K 开不开得出来看设备，录制页最下面会写实际画质。字只在屏幕上，不会录进视频。</div></div>
     ${shoot ? `<details class="card md"><summary>拍摄要求（每次开拍前看一眼）</summary>${md(shoot)}</details>` : ''}
     <div class="card"><h2>退出</h2><div class="small muted">删掉这台设备上存的看稿密码和文案（开录记录没传完的也会丢）。</div>
       <button class="btn sm" data-act="logout" style="margin-top:8px">退出并清掉</button></div>

@@ -889,14 +889,50 @@ function pagePrompt(el) {
 }
 
 // ---------- 边看边录（网页里用摄像头录；提词贴在屏幕最上面、靠近前置摄像头，字不会录进视频） ----------
-const C = { stream: null, rec: null, chunks: [], facing: LS.get('facing', 'user'), mark: null, t0: 0, timer: null, blob: null, url: '', bps: 10e6, land: null, rotT: 0 };
+const C = { stream: null, out: null, rec: null, chunks: [], facing: LS.get('facing', 'user'), mark: null, t0: 0, timer: null, blob: null, url: '', bps: 10e6, land: null, rotT: 0 };
 function pickMime() {
   if (!window.MediaRecorder) return null;
   for (const m of ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'])
     if (MediaRecorder.isTypeSupported(m)) return m;
   return '';
 }
-function stopStream() { if (C.stream) { C.stream.getTracks().forEach(x => x.stop()); C.stream = null; } }
+function stopStream() { pipeStop(); if (C.stream) { C.stream.getTracks().forEach(x => x.stop()); C.stream = null; } C.out = null; }
+// 网页里裁画面：相机给的方向/比例和你选的不一样（比如要竖屏它给横的），或者要 2 倍但镜头不让网页调焦距，
+// 就把摄像头画面中间那块画到一张画布上，录的是画布（最长边 1920，720p 档 1280）。
+const CP = { cv: null, raf: 0, vfc: 0, track: null };
+function pipeStop() {
+  const v = $('#live');
+  if (CP.vfc && v && v.cancelVideoFrameCallback) v.cancelVideoFrameCallback(CP.vfc);
+  if (CP.raf) cancelAnimationFrame(CP.raf);
+  if (CP.track) CP.track.stop();
+  if (CP.cv) CP.cv.remove();
+  if (v) v.classList.remove('src');
+  CP.cv = null; CP.raf = 0; CP.vfc = 0; CP.track = null;
+}
+function pipeStart(v, aspect, dz, cap) {
+  if (!HTMLCanvasElement.prototype.captureStream) return null;
+  const box = () => {   // 每一帧按当前画面大小算：取中间、按比例、再按 2 倍缩小一半
+    const vw = v.videoWidth, vh = v.videoHeight; if (!vw || !vh) return null;
+    let cw = vw, ch = vh; if (vw / vh > aspect) cw = vh * aspect; else ch = vw / aspect;
+    cw /= dz; ch /= dz; return { sx: (vw - cw) / 2, sy: (vh - ch) / 2, cw, ch };
+  };
+  const b0 = box(); if (!b0) return null;
+  const k = Math.min(1, cap / Math.max(b0.cw, b0.ch));
+  const cv = document.createElement('canvas');
+  cv.width = Math.round(b0.cw * k / 2) * 2; cv.height = Math.round(b0.ch * k / 2) * 2;
+  cv.className = 'live' + (v.classList.contains('mirror') ? ' mirror' : '');
+  const ctx = cv.getContext('2d');
+  const draw = () => { const b = box(); if (b) try { ctx.drawImage(v, b.sx, b.sy, b.cw, b.ch, 0, 0, cv.width, cv.height); } catch (e) { } };
+  draw();
+  if (v.requestVideoFrameCallback) { const f = () => { draw(); CP.vfc = v.requestVideoFrameCallback(f); }; CP.vfc = v.requestVideoFrameCallback(f); }
+  else { const f = () => { draw(); CP.raf = requestAnimationFrame(f); }; CP.raf = requestAnimationFrame(f); }
+  let tr = null; try { tr = cv.captureStream(30).getVideoTracks()[0]; } catch (e) { }
+  if (!tr) { if (CP.vfc && v.cancelVideoFrameCallback) v.cancelVideoFrameCallback(CP.vfc); cancelAnimationFrame(CP.raf); CP.vfc = 0; CP.raf = 0; return null; }
+  v.after(cv); v.classList.add('src');
+  CP.cv = cv; CP.track = tr;
+  return { track: tr, w: cv.width, h: cv.height };
+}
+const waitMeta = v => new Promise(res => { if (v.videoWidth) return res(); const t = setTimeout(res, 3000); v.addEventListener('loadedmetadata', () => { clearTimeout(t); setTimeout(res, 50); }, { once: true }); });
 const camRecording = () => !!(C.rec && C.rec.state === 'recording');
 function camClose() {
   if (camRecording()) { try { C.rec.stop(); } catch (e) { } }
@@ -911,20 +947,38 @@ async function openCam() {
   stopStream();
   const q = LS.get('camQ', '4k');
   const long = q === '720' ? 1280 : q === '1080' ? 1920 : 3840, short = q === '720' ? 720 : q === '1080' ? 1080 : 2160;
+  const vert = LS.get('camOri', 'v') === 'v', zoom = +LS.get('camZoom', 1) || 1, aspect = vert ? 9 / 16 : 16 / 9;
   C.land = innerWidth > innerHeight;
   C.stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: C.facing, width: { ideal: C.land ? long : short }, height: { ideal: C.land ? short : long }, frameRate: { ideal: 30 } },
+    video: { facingMode: C.facing, width: { ideal: vert ? short : long }, height: { ideal: vert ? long : short }, aspectRatio: { ideal: aspect }, frameRate: { ideal: 30 } },
     audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
   if (PR.p && PR.p.gate) PR.p.gate.unhook();   // 换了摄像头：下次滚屏重新接上新的麦克风
   const v = $('#live'); if (!v) return stopStream();
   v.srcObject = C.stream; v.classList.toggle('mirror', C.facing === 'user');
   await v.play().catch(() => { });
   const tr = C.stream.getVideoTracks()[0];
-  const s = tr && tr.getSettings ? tr.getSettings() : {};
-  const px = (s.width || 1080) * (s.height || 1920);
+  // 2 倍：镜头肯让网页调焦距就用镜头（画质不掉），不肯就网页里裁
+  let lens = false;
+  try {
+    const caps = tr && tr.getCapabilities ? tr.getCapabilities() : {};
+    if (caps.zoom && caps.zoom.max >= 2) { lens = true; if (zoom !== 1) await tr.applyConstraints({ advanced: [{ zoom: Math.max(caps.zoom.min || 1, Math.min(caps.zoom.max, zoom)) }] }); }
+  } catch (e) { lens = false; }
+  await waitMeta(v);
+  const vw = v.videoWidth || 0, vh = v.videoHeight || 0;
+  const off = vw && vh ? Math.abs(vw / vh - aspect) / aspect : 0;   // 相机给的比例和要的差多少
+  let w = vw, h = vh, how = '';
+  C.out = C.stream;
+  if (off > 0.03 || (zoom > 1 && !lens)) {
+    const p = pipeStart(v, aspect, lens ? 1 : zoom, q === '720' ? 1280 : 1920);
+    if (p) { C.out = new MediaStream([p.track, ...C.stream.getAudioTracks()]); w = p.w; h = p.h; const shape = vh > vw * 1.03 ? '竖' : vw > vh * 1.03 ? '横' : '方'; how = shape !== (vert ? '竖' : '横') ? `相机给的是${shape}的，网页裁成${vert ? '竖' : '横'}的` : zoom > 1 && !lens ? '2 倍是网页裁的' : '网页按比例裁过'; if (zoom > 1 && !lens && !how.startsWith('2')) how += '，2 倍也是网页裁的'; }
+    else how = '这个浏览器裁不了画面，按相机给的录';
+  }
+  const px = (w || 1080) * (h || 1920);
   C.bps = px >= 3840 * 2160 * 0.9 ? 24e6 : px >= 1920 * 1080 * 0.9 ? 10e6 : 5e6;
-  const less = q === '4k' && Math.max(s.width || 0, s.height || 0) < 3800 ? '（这台设备网页里最高只给到这些）' : '';
-  const info = $('#caminfo'); if (info) info.textContent = `${s.width || '?'}×${s.height || '?'} · ${C.facing === 'user' ? '前置' : '后置'}${less} · 字只在屏幕上，不会录进视频`;
+  const s = tr && tr.getSettings ? tr.getSettings() : {};
+  const less = q === '4k' && !CP.cv && Math.max(s.width || vw, s.height || vh) < 3800 ? '（这台设备网页里最高只给到这些）' : '';
+  const info = $('#caminfo');
+  if (info) info.textContent = `${w || '?'}×${h || '?'} ${vert ? '竖屏' : '横屏'}${zoom > 1 ? ' 2×' + (lens ? '（镜头）' : '') : ''} · ${C.facing === 'user' ? '前置' : '后置'}${less}${how ? ' · ' + how : ''} · 字只在屏幕上，不会录进视频`;
 }
 function pageCam(el) {
   const t = M.byId[route.arg];
@@ -936,6 +990,8 @@ function pageCam(el) {
     <div class="pr-bar">
       <div class="r"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${whoTags(t)}${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="ctime">0:00</span></div>
       <div class="more ${LS.get('camMore', false) ? '' : 'hidden'}" id="cmore">${promptSettings('cam')}</div>
+      <div class="r camopts"><div class="seg" id="cori">${[['v', '竖屏'], ['h', '横屏']].map(([v, l]) => `<button data-v="${v}" class="${LS.get('camOri', 'v') === v ? 'on' : ''}">${l}</button>`).join('')}</div>
+        <div class="seg" id="czoom">${[['1', '1×'], ['2', '2×']].map(([v, l]) => `<button data-v="${v}" class="${String(LS.get('camZoom', 1)) === v ? 'on' : ''}">${l}</button>`).join('')}</div></div>
       <div class="r shootrow">
         <div class="side"><button class="btn" id="cflip">⟲ ${C.facing === 'user' ? '后置' : '前置'}</button><button class="btn" id="cmorebtn">⋯</button></div>
         <button class="shoot" id="cshoot" aria-label="开始录"></button>
@@ -968,7 +1024,7 @@ function pageCam(el) {
     await countdown($('.cam'));
     C.chunks = [];
     try {
-      C.rec = new MediaRecorder(C.stream, Object.assign(mime ? { mimeType: mime } : {}, { videoBitsPerSecond: C.bps, audioBitsPerSecond: 160000 }));
+      C.rec = new MediaRecorder(C.out || C.stream, Object.assign(mime ? { mimeType: mime } : {}, { videoBitsPerSecond: C.bps, audioBitsPerSecond: 160000 }));
     } catch (err) { return toast('开不了录像：' + err.message, 'err'); }
     C.rec.ondataavailable = e => { if (e.data && e.data.size) C.chunks.push(e.data); };
     C.rec.onstop = () => camReview(t);
@@ -979,6 +1035,14 @@ function pageCam(el) {
     clearInterval(C.timer); C.timer = setInterval(() => { const x = $('#ctime'); if (x) x.innerHTML = `<span class="recdot"></span>${fmtSec((Date.now() - C.t0) / 1000)}`; }, 500);
     await startPlay(pr, C.stream);
   });
+  const camOpt = (id, key, conv) => $('#' + id).addEventListener('click', e => {
+    const b = e.target.closest('button[data-v]'); if (!b) return;
+    if (camRecording()) return toast('正在录，停下来再换', 'err');
+    LS.set(key, conv(b.dataset.v)); $$('#' + id + ' button').forEach(x => x.classList.toggle('on', x === b));
+    openCam().catch(camErr);
+  });
+  camOpt('cori', 'camOri', v => v);
+  camOpt('czoom', 'camZoom', v => +v);
   window.addEventListener('resize', camRotate);
   openCam().catch(camErr);
   wake(true);

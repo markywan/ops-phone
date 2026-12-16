@@ -181,8 +181,14 @@ details summary { cursor: pointer; color: var(--navy); font-weight: 600; font-si
 
 /* 边看边录 */
 .cam { position: fixed; inset: 0; background: #000; color: #f4f4f6; }
-.cam video.live { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
-.cam video.live.mirror { transform: scaleX(-1); }
+/* 预览按「录出来的样子」整张显示（不裁不放大），比例和屏幕不一样时上下或左右留黑边 */
+.cam .live { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.cam .live.mirror { transform: scaleX(-1); }
+.cam video.live.src { opacity: 0; }   /* 网页在裁画面时：原画面藏在后面，显示裁好的那张 */
+.cam .camopts { justify-content: center; gap: 10px; }
+.cam .camopts .seg { flex: none; margin: 0; background: #1b1d23; }
+.cam .camopts .seg button { color: #aab0ba; padding: 6px 14px; }
+.cam .camopts .seg button.on { background: #314d6e; color: #fff; box-shadow: none; }
 .cam .prompter { position: absolute; left: 50%; top: var(--safe-t); transform: translateX(-50%); height: 36%; background: rgba(0,0,0,.62); border-radius: 0 0 14px 14px; }
 .cam .prompter .pb { opacity: .62; text-shadow: 0 1px 3px rgba(0,0,0,.9); }
 .cam .prompter .pb.cur { opacity: 1; }

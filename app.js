@@ -943,19 +943,50 @@ function camRotate() {   // 转了屏（横竖换了）：没在录就按新方�
   clearTimeout(C.rotT);
   C.rotT = setTimeout(() => { if (route.name === 'cam' && !camRecording() && (innerWidth > innerHeight) !== C.land) openCam().catch(camErr); }, 700);
 }
+// 向摄像头要画面。iPhone 17 的前置（方形传感器）竖着拿也只给网页横画面，网页再裁成竖的就只剩中间一窄条、像放大了。
+// 所以要竖屏却拿到横的时，再试「方形」「4:3」，挑最高（竖着最宽）的那种再裁；挑中的记在这台设备上，下次直接用。
+const camAudio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+const camKey = vert => `${C.facing}-${vert ? 'v' : 'h'}-${LS.get('camQ', '4k')}-${innerWidth > innerHeight ? 'l' : 'p'}`;
+async function camTry(video) {
+  stopStream();
+  C.stream = await navigator.mediaDevices.getUserMedia({ video: Object.assign({ facingMode: C.facing, frameRate: { ideal: 30 } }, video), audio: camAudio });
+  const v = $('#live'); if (!v) { stopStream(); return null; }
+  v.srcObject = C.stream; await v.play().catch(() => { }); await waitMeta(v);
+  return { w: v.videoWidth || 0, h: v.videoHeight || 0 };
+}
 async function openCam() {
   stopStream();
   const q = LS.get('camQ', '4k');
   const long = q === '720' ? 1280 : q === '1080' ? 1920 : 3840, short = q === '720' ? 720 : q === '1080' ? 1080 : 2160;
   const vert = LS.get('camOri', 'v') === 'v', zoom = +LS.get('camZoom', 1) || 1, aspect = vert ? 9 / 16 : 16 / 9;
   C.land = innerWidth > innerHeight;
-  C.stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: C.facing, width: { ideal: vert ? short : long }, height: { ideal: vert ? long : short }, aspectRatio: { ideal: aspect }, frameRate: { ideal: 30 } },
-    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  // 打分：要竖屏看「高/宽」，要横屏看「宽/高」，越大越好（到 16:9 就封顶）；差不多的留先试到的（像素多）
+  const score = d => d && d.w && d.h ? Math.min(16 / 9, vert ? d.h / d.w : d.w / d.h) : -1;
+  const fits = LS.get('camFit', {}), key = camKey(vert), fit = fits[key];
+  const first = fit ? { width: { ideal: fit.w }, height: { ideal: fit.h } }
+    : { width: { ideal: vert ? short : long }, height: { ideal: vert ? long : short }, aspectRatio: { ideal: aspect } };
+  let cur = { req: first, d: await camTry(first) }; if (!cur.d) return;
+  if (!fit) {
+    let best = cur;
+    if (score(cur.d) < 16 / 9 * 0.99) {
+      const info0 = $('#caminfo'); if (info0) info0.textContent = '相机给的画面方向不对，正在找竖着最宽的画面…';
+      const sq = q === '720' ? 960 : 1920, tq = q === '720' ? [1280, 960] : [1920, 1440];
+      for (const [w, h] of [[sq, sq], tq, [tq[1], tq[0]]]) {   // 方形、横的 4:3、竖的 3:4
+        const req = { width: { ideal: w }, height: { ideal: h } };
+        let d = null; try { d = await camTry(req); } catch (e) { d = null; }
+        if (!$('#live')) return;
+        if (!d) continue;
+        cur = { req, d };
+        if (score(d) > score(best.d) + 0.01) best = cur;
+        if (score(best.d) >= 16 / 9 * 0.99) break;
+      }
+      if (best !== cur) { cur = { req: best.req, d: await camTry(best.req) }; if (!cur.d) return; }
+    }
+    fits[key] = { w: best.req.width.ideal, h: best.req.height.ideal }; LS.set('camFit', fits);
+  }
   if (PR.p && PR.p.gate) PR.p.gate.unhook();   // 换了摄像头：下次滚屏重新接上新的麦克风
   const v = $('#live'); if (!v) return stopStream();
-  v.srcObject = C.stream; v.classList.toggle('mirror', C.facing === 'user');
-  await v.play().catch(() => { });
+  v.classList.toggle('mirror', C.facing === 'user');
   const tr = C.stream.getVideoTracks()[0];
   // 2 倍：镜头肯让网页调焦距就用镜头（画质不掉），不肯就网页里裁
   let lens = false;
@@ -970,7 +1001,7 @@ async function openCam() {
   C.out = C.stream;
   if (off > 0.03 || (zoom > 1 && !lens)) {
     const p = pipeStart(v, aspect, lens ? 1 : zoom, q === '720' ? 1280 : 1920);
-    if (p) { C.out = new MediaStream([p.track, ...C.stream.getAudioTracks()]); w = p.w; h = p.h; const shape = vh > vw * 1.03 ? '竖' : vw > vh * 1.03 ? '横' : '方'; how = shape !== (vert ? '竖' : '横') ? `相机给的是${shape}的，网页裁成${vert ? '竖' : '横'}的` : zoom > 1 && !lens ? '2 倍是网页裁的' : '网页按比例裁过'; if (zoom > 1 && !lens && !how.startsWith('2')) how += '，2 倍也是网页裁的'; }
+    if (p) { C.out = new MediaStream([p.track, ...C.stream.getAudioTracks()]); w = p.w; h = p.h; const shape = vh > vw * 1.03 ? '竖' : vw > vh * 1.03 ? '横' : '方'; how = shape !== (vert ? '竖' : '横') ? `相机给的是 ${vw}×${vh}（${shape}的），网页裁成${vert ? '竖' : '横'}的` : zoom > 1 && !lens ? '2 倍是网页裁的' : '网页按比例裁过'; if (zoom > 1 && !lens && !how.startsWith('2')) how += '，2 倍也是网页裁的'; }
     else how = '这个浏览器裁不了画面，按相机给的录';
   }
   const px = (w || 1080) * (h || 1920);

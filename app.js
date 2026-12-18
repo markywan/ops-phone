@@ -144,8 +144,17 @@ async function refresh(quiet) {
   else renderTop();
 }
 
+const APP_V = '12-18b';   // 和 sw.js 的 V 一起改，页面上显示，方便看手机是不是新版
 async function boot() {
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => { });
+  if ('serviceWorker' in navigator) {
+    // 新版装好接手时自动刷新一次（正在录、正在滚稿就不刷，下次打开再换）
+    const had = !!navigator.serviceWorker.controller; let reloading = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!had || reloading || camRecording() || (PR.p && PR.p.playing)) return;
+      reloading = true; location.reload();
+    });
+    navigator.serviceWorker.register('sw.js').then(r => r && r.update && r.update()).catch(() => { });
+  }
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { }
   A.events = (await KV.get('events')) || [];
   A.keyRec = await KV.get('keys');
@@ -889,7 +898,7 @@ function pagePrompt(el) {
 }
 
 // ---------- 边看边录（网页里用摄像头录；提词贴在屏幕最上面、靠近前置摄像头，字不会录进视频） ----------
-const C = { stream: null, out: null, rec: null, chunks: [], facing: LS.get('facing', 'user'), mark: null, t0: 0, timer: null, blob: null, url: '', bps: 10e6, land: null, rotT: 0 };
+const C = { diag: [], narrow: false, stream: null, out: null, rec: null, chunks: [], facing: LS.get('facing', 'user'), mark: null, t0: 0, timer: null, blob: null, url: '', bps: 10e6, land: null, rotT: 0 };
 function pickMime() {
   if (!window.MediaRecorder) return null;
   for (const m of ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'])
@@ -960,21 +969,30 @@ async function openCam() {
   const long = q === '720' ? 1280 : q === '1080' ? 1920 : 3840, short = q === '720' ? 720 : q === '1080' ? 1080 : 2160;
   const vert = LS.get('camOri', 'v') === 'v', zoom = +LS.get('camZoom', 1) || 1, aspect = vert ? 9 / 16 : 16 / 9;
   C.land = innerWidth > innerHeight;
-  // 打分：要竖屏看「高/宽」，要横屏看「宽/高」，越大越好（到 16:9 就封顶）；差不多的留先试到的（像素多）
-  const score = d => d && d.w && d.h ? Math.min(16 / 9, vert ? d.h / d.w : d.w / d.h) : -1;
-  const fits = LS.get('camFit', {}), key = camKey(vert), fit = fits[key];
-  const first = fit ? { width: { ideal: fit.w }, height: { ideal: fit.h } }
-    : { width: { ideal: vert ? short : long }, height: { ideal: vert ? long : short }, aspectRatio: { ideal: aspect } };
+  // 打分：要竖屏看「高/宽」，要横屏看「宽/高」，越大越好（到 16:9 就封顶）；裁出来太小（长边不到 960）的不要
+  const floor = q === '720' ? 640 : 960;
+  const score = d => {
+    if (!d || !d.w || !d.h) return -1;
+    const longSide = vert ? Math.min(d.h, d.w * 16 / 9) : Math.min(d.w, d.h * 16 / 9);
+    return longSide < floor ? 0 : Math.min(16 / 9, vert ? d.h / d.w : d.w / d.h);
+  };
+  const fits = LS.get('camFit2', {}), key = camKey(vert), fit = fits[key];
+  const first = fit || { width: { ideal: vert ? short : long }, height: { ideal: vert ? long : short }, aspectRatio: { ideal: aspect } };
+  const tell = (r, d) => `要 ${r.width.ideal}×${r.height.ideal}${r.aspectRatio ? '（比例 ' + (+r.aspectRatio.ideal).toFixed(2) + '）' : ''} → 给 ${d ? d.w + '×' + d.h : '打不开'}`;
+  C.diag = [];
   let cur = { req: first, d: await camTry(first) }; if (!cur.d) return;
+  C.diag.push(tell(first, cur.d));
   if (!fit) {
     let best = cur;
     if (score(cur.d) < 16 / 9 * 0.99) {
-      const info0 = $('#caminfo'); if (info0) info0.textContent = '相机给的画面方向不对，正在找竖着最宽的画面…';
+      const info0 = $('#caminfo'); if (info0) info0.textContent = '相机给的画面方向不对，正在找竖着最宽的画面（第一次要几秒）…';
       const sq = q === '720' ? 960 : 1920, tq = q === '720' ? [1280, 960] : [1920, 1440];
-      for (const [w, h] of [[sq, sq], tq, [tq[1], tq[0]]]) {   // 方形、横的 4:3、竖的 3:4
-        const req = { width: { ideal: w }, height: { ideal: h } };
+      const tries = [[sq, sq, 1], [tq[0], tq[1], 4 / 3], [tq[1], tq[0], 3 / 4], [1440, 1080, 4 / 3], [1080, 1440, 3 / 4]];   // 方形、4:3、3:4
+      for (const [w, h, ar] of tries) {
+        const req = { width: { ideal: w }, height: { ideal: h }, aspectRatio: { ideal: ar } };
         let d = null; try { d = await camTry(req); } catch (e) { d = null; }
         if (!$('#live')) return;
+        C.diag.push(tell(req, d));
         if (!d) continue;
         cur = { req, d };
         if (score(d) > score(best.d) + 0.01) best = cur;
@@ -982,8 +1000,9 @@ async function openCam() {
       }
       if (best !== cur) { cur = { req: best.req, d: await camTry(best.req) }; if (!cur.d) return; }
     }
-    fits[key] = { w: best.req.width.ideal, h: best.req.height.ideal }; LS.set('camFit', fits);
+    fits[key] = best.req; LS.set('camFit2', fits);
   }
+  C.narrow = vert ? cur.d.w > cur.d.h * 1.03 : cur.d.h > cur.d.w * 1.03;   // 找完了还是横的（要竖屏时）
   if (PR.p && PR.p.gate) PR.p.gate.unhook();   // 换了摄像头：下次滚屏重新接上新的麦克风
   const v = $('#live'); if (!v) return stopStream();
   v.classList.toggle('mirror', C.facing === 'user');
@@ -1007,9 +1026,15 @@ async function openCam() {
   const px = (w || 1080) * (h || 1920);
   C.bps = px >= 3840 * 2160 * 0.9 ? 24e6 : px >= 1920 * 1080 * 0.9 ? 10e6 : 5e6;
   const s = tr && tr.getSettings ? tr.getSettings() : {};
+  try {
+    const cp = tr && tr.getCapabilities ? tr.getCapabilities() : {};
+    const rg = x => x && x.max ? `${x.min != null ? +(+x.min).toFixed(2) : '?'}–${+(+x.max).toFixed(2)}` : '没说';
+    C.diag.push(`相机说能给：宽 ${rg(cp.width)}，高 ${rg(cp.height)}，比例 ${rg(cp.aspectRatio)}，焦距 ${rg(cp.zoom)}`);
+  } catch (e) { }
+  const dg = $('#camdiag'); if (dg) dg.textContent = '相机信息（发我截图用）：' + C.diag.join('；') + `；网页版本 ${APP_V}`;
   const less = q === '4k' && !CP.cv && Math.max(s.width || vw, s.height || vh) < 3800 ? '（这台设备网页里最高只给到这些）' : '';
   const info = $('#caminfo');
-  if (info) info.textContent = `${w || '?'}×${h || '?'} ${vert ? '竖屏' : '横屏'}${zoom > 1 ? ' 2×' + (lens ? '（镜头）' : '') : ''} · ${C.facing === 'user' ? '前置' : '后置'}${less}${how ? ' · ' + how : ''} · 字只在屏幕上，不会录进视频`;
+  if (info) info.textContent = `${w || '?'}×${h || '?'} ${vert ? '竖屏' : '横屏'}${zoom > 1 ? ' 2×' + (lens ? '（镜头）' : '') : ''} · ${C.facing === 'user' ? '前置' : '后置'}${less}${how ? ' · ' + how : ''}${C.narrow ? ' · iPhone 只给网页横画面，竖着只能裁中间；要更宽请选横屏，或用相机 App 录' : ''} · 字只在屏幕上，不会录进视频 · 网页 ${APP_V}`;
 }
 function pageCam(el) {
   const t = M.byId[route.arg];
@@ -1020,7 +1045,7 @@ function pageCam(el) {
     <div class="prompter" id="prompter"><div class="face hidden"></div><div class="readline"></div><div class="fade-top"></div><div class="fade-bot"></div><div class="prompter-inner"></div><div class="pst"></div></div>
     <div class="pr-bar">
       <div class="r"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${whoTags(t)}${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="ctime">0:00</span></div>
-      <div class="more ${LS.get('camMore', false) ? '' : 'hidden'}" id="cmore">${promptSettings('cam')}</div>
+      <div class="more ${LS.get('camMore', false) ? '' : 'hidden'}" id="cmore">${promptSettings('cam')}<div class="small" id="camdiag" style="color:#8b919c;line-height:1.5"></div><button class="btn sm" id="camrefit">重新找最宽的画面</button></div>
       <div class="r camopts"><div class="seg" id="cori">${[['v', '竖屏'], ['h', '横屏']].map(([v, l]) => `<button data-v="${v}" class="${LS.get('camOri', 'v') === v ? 'on' : ''}">${l}</button>`).join('')}</div>
         <div class="seg" id="czoom">${[['1', '1×'], ['2', '2×']].map(([v, l]) => `<button data-v="${v}" class="${String(LS.get('camZoom', 1)) === v ? 'on' : ''}">${l}</button>`).join('')}</div></div>
       <div class="r shootrow">
@@ -1072,6 +1097,7 @@ function pageCam(el) {
     LS.set(key, conv(b.dataset.v)); $$('#' + id + ' button').forEach(x => x.classList.toggle('on', x === b));
     openCam().catch(camErr);
   });
+  $('#camrefit').addEventListener('click', () => { if (camRecording()) return; LS.set('camFit2', {}); openCam().catch(camErr); });
   camOpt('cori', 'camOri', v => v);
   camOpt('czoom', 'camZoom', v => +v);
   window.addEventListener('resize', camRotate);

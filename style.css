@@ -65,7 +65,7 @@ button, input, select { font: inherit; }
 .btn.sm { padding: 6px 10px; font-size: 13px; border-radius: 9px; }
 .btn.block { width: 100%; }
 .btn:disabled { opacity: .45; }
-.acts { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin: 12px 0; }
+.acts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 12px 0; }
 .acts .btn { flex-direction: column; padding: 10px 4px; font-size: 14px; gap: 2px; }
 .acts .btn span { font-size: 20px; line-height: 1.1; }
 
@@ -227,3 +227,24 @@ h1 .who-tags, .c .who-tags { margin-left: 6px; }
 .who-tag.w-mark { --wc: #2b8a3e; }
 .who-tags.big .who-tag { font-size: 13px; line-height: 22px; padding: 0 8px; border-radius: 5px; }
 .pr-top .who-tag { font-size: 10px; line-height: 16px; }
+
+/* 小窗提词：稿子做成滚动字幕视频，放进画中画浮在相机上 */
+.pip .pipbox { margin: 0 0 10px; }
+.pip .pipbox video, .pip .pipwait { display: block; width: 100%; aspect-ratio: 4 / 3; background: #000; border-radius: 12px; }
+.pip .pipwait { display: flex; align-items: center; justify-content: center; color: #b9bec7; font-size: 14px; padding: 16px; text-align: center; box-sizing: border-box; }
+.pip .row2 { display: flex; margin: 0 0 12px; }
+.pip .btn.big { flex: 1; padding: 14px; font-size: 17px; }
+.pip .btn[disabled] { opacity: .45; }
+.pip .more { display: flex; flex-direction: column; gap: 10px; }
+.pip .more .r { display: flex; gap: 8px; align-items: center; }
+.pip .more label { display: flex; align-items: center; gap: 8px; font-size: 14px; flex: 1; }
+.pip .more input[type=range] { flex: 1; accent-color: var(--gold); }
+.pip .more .v { width: 40px; text-align: right; font-family: ui-monospace, Menlo, monospace; font-size: 13px; color: var(--mute); }
+.pip .more .lab { font-size: 14px; flex: none; width: 64px; }
+.pip .more .seg { flex: 1; margin: 0; }
+.pip .btns { display: flex; gap: 8px; }
+.pip .btns .btn { flex: 1; }
+.pip .steps { font-size: 15px; padding: 12px 14px 12px 32px; }
+.pip .steps li { margin: 4px 0; }
+#piphold { position: fixed; left: 0; bottom: 0; width: 2px; height: 2px; overflow: hidden; opacity: .01; pointer-events: none; }
+#piphold video { width: 2px; height: 2px; }

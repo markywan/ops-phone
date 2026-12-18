@@ -144,13 +144,13 @@ async function refresh(quiet) {
   else renderTop();
 }
 
-const APP_V = '12-18b';   // 和 sw.js 的 V 一起改，页面上显示，方便看手机是不是新版
+const APP_V = '12-19a';   // 和 sw.js 的 V 一起改，页面上显示，方便看手机是不是新版
 async function boot() {
   if ('serviceWorker' in navigator) {
-    // 新版装好接手时自动刷新一次（正在录、正在滚稿就不刷，下次打开再换）
+    // 新版装好接手时自动刷新一次（在边看边录页、正在滚稿就不刷，下次打开再换）
     const had = !!navigator.serviceWorker.controller; let reloading = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!had || reloading || camRecording() || (PR.p && PR.p.playing)) return;
+      if (!had || reloading || route.name === 'cam' || camRecording() || (PR.p && PR.p.playing)) return;
       reloading = true; location.reload();
     });
     navigator.serviceWorker.register('sw.js').then(r => r && r.update && r.update()).catch(() => { });
@@ -172,7 +172,7 @@ async function boot() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
     if (route.name === 'p' || route.name === 'cam') wake(true);
-    if (A.pend) showPend();
+    if (A.pend && route.name !== 'pip') showPend();
     if (Date.now() - A.fetchedAt > 60 * 1000) refresh(true);
     pushEvents();
   });
@@ -593,6 +593,14 @@ window.addEventListener('hashchange', () => render());
 function leaving(prev) {
   if (prev.name === 'p' || prev.name === 'cam') { wake(false); if (PR.p) { PR.p.destroy(); PR.p = null; } }
   if (prev.name === 'cam') camClose();
+  if (prev.name === 'pip') {   // 小窗还开着就把视频挪到页面外面留着，不然换页小窗就没了
+    PIP.seq++;
+    const v = PIP.v;
+    if (v && (document.pictureInPictureElement === v || v.webkitPresentationMode === 'picture-in-picture')) {
+      let h = $('#piphold'); if (!h) { h = document.createElement('div'); h.id = 'piphold'; document.body.appendChild(h); }
+      h.appendChild(v);
+    }
+  }
 }
 function render() {
   const prev = route; route = parseRoute();
@@ -606,11 +614,11 @@ function render() {
   }
   $('#tabs').classList.toggle('hidden', full);
   $$('#tabs a').forEach(a => a.classList.toggle('on', a.dataset.r === route.name || (route.name === 't' && a.dataset.r === LS.get('lastList', 'today'))));
-  const pages = { today: pageToday, all: pageAll, t: pageTopic, p: pagePrompt, cam: pageCam, log: pageLog, set: pageSet };
+  const pages = { today: pageToday, all: pageAll, t: pageTopic, p: pagePrompt, cam: pageCam, pip: pagePip, log: pageLog, set: pageSet };
   (pages[route.name] || pageToday)(app);
   if (!full) window.scrollTo(0, route.name === prev.name && route.arg === prev.arg ? window.scrollY : 0);
   updatePendBadge();
-  if (A.pend && !full) showPend();
+  if (A.pend && !full && route.name !== 'pip') showPend();   // 小窗提词页自己有「录完了」
 }
 function topBar(title, sub, back) {
   return `<div class="top">${back ? `<a class="back" href="${back}">‹</a>` : ''}<div style="flex:1;min-width:0"><h1>${esc(title)}</h1>${sub ? `<div class="sub" id="top-sub">${sub}</div>` : ''}</div></div>`;
@@ -724,7 +732,7 @@ function pageToday(el) {
       <div class="k">今天排的</div>
       <a href="#t/${esc(main.id)}" data-list="today" class="row-link"><div class="c">${esc(coverOf(main))}</div><div class="t">${esc(main.title || '')}</div></a>
       <div class="chips" style="margin-top:6px"><span class="chip">${esc(main.id)}</span>${chips(main)}</div>
-      <div class="btns"><a class="btn gold" href="#cam/${esc(main.id)}">◎ 边看边录</a><a class="btn ghost" href="#p/${esc(main.id)}">▶ 提词</a><button class="btn ghost" data-act="rec" data-id="${esc(main.id)}">● 开录</button><a class="btn ghost" href="#t/${esc(main.id)}">文案</a></div>
+      <div class="btns"><a class="btn gold" href="#pip/${esc(main.id)}">⧉ 小窗提词</a><a class="btn ghost" href="#cam/${esc(main.id)}">◎ 边看边录</a><a class="btn ghost" href="#p/${esc(main.id)}">▶ 提词</a><button class="btn ghost" data-act="rec" data-id="${esc(main.id)}">● 开录</button><a class="btn ghost" href="#t/${esc(main.id)}">文案</a></div>
     </div>` : `<div class="card"><div class="empty">今天没排口播。${day && day.node ? esc(day.node) : ''}</div></div>`}
     ${todays.filter(t => t !== main).length ? `<div class="card"><h2>今天还有</h2>${todays.filter(t => t !== main).map(t => row(t, 'today')).join('')}</div>` : ''}
     ${day && day.node && main ? `<div class="note">📌 ${esc(day.node)}</div>` : ''}
@@ -783,7 +791,8 @@ function pageTopic(el) {
       <span class="cover">封面：${esc(coverOf(t))}${meta.cover_sub ? ' ／ ' + esc(meta.cover_sub) : ''}</span>
       <div class="chips" style="margin-top:8px">${[t.cat, t.sub, t.level, t.material].filter(Boolean).map(x => `<span class="chip">${esc(x)}</span>`).join('')}<span class="chip">约 ${fmtSec(secs)}</span>${chips(t, true)}</div></div>
     <div class="acts">
-      <a class="btn gold" href="#cam/${esc(t.id)}"><span>◎</span>边看边录</a>
+      <a class="btn gold" href="#pip/${esc(t.id)}"><span>⧉</span>小窗提词·相机录</a>
+      <a class="btn" href="#cam/${esc(t.id)}"><span>◎</span>边看边录</a>
       <a class="btn pri" href="#p/${esc(t.id)}"><span>▶</span>提词</a>
       <button class="btn red" data-act="rec" data-id="${esc(t.id)}"><span>●</span>开录·用相机</button>
     </div>
@@ -898,14 +907,19 @@ function pagePrompt(el) {
 }
 
 // ---------- 边看边录（网页里用摄像头录；提词贴在屏幕最上面、靠近前置摄像头，字不会录进视频） ----------
-const C = { diag: [], narrow: false, stream: null, out: null, rec: null, chunks: [], facing: LS.get('facing', 'user'), mark: null, t0: 0, timer: null, blob: null, url: '', bps: 10e6, land: null, rotT: 0 };
+const C = { seq: 0, stoppedAt: 0, frames: 0, f0: 0, fps: 0, w: 0, h: 0, diag: [], narrow: false, stream: null, out: null, rec: null, chunks: [], facing: LS.get('facing', 'user'), mark: null, t0: 0, timer: null, blob: null, url: '', bps: 10e6, land: null, rotT: 0 };
 function pickMime() {
   if (!window.MediaRecorder) return null;
   for (const m of ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'])
     if (MediaRecorder.isTypeSupported(m)) return m;
   return '';
 }
-function stopStream() { pipeStop(); if (C.stream) { C.stream.getTracks().forEach(x => x.stop()); C.stream = null; } C.out = null; }
+function stopStream() {
+  pipeStop();
+  if (C.stream) { C.stream.getTracks().forEach(x => x.stop()); C.stream = null; C.stoppedAt = Date.now(); }
+  C.out = null;
+  const v = $('#live'); if (v && v.srcObject) v.srcObject = null;
+}
 // 网页里裁画面：相机给的方向/比例和你选的不一样（比如要竖屏它给横的），或者要 2 倍但镜头不让网页调焦距，
 // 就把摄像头画面中间那块画到一张画布上，录的是画布（最长边 1920，720p 档 1280）。
 const CP = { cv: null, raf: 0, vfc: 0, track: null };
@@ -933,8 +947,10 @@ function pipeStart(v, aspect, dz, cap) {
   const ctx = cv.getContext('2d');
   const draw = () => { const b = box(); if (b) try { ctx.drawImage(v, b.sx, b.sy, b.cw, b.ch, 0, 0, cv.width, cv.height); } catch (e) { } };
   draw();
-  if (v.requestVideoFrameCallback) { const f = () => { draw(); CP.vfc = v.requestVideoFrameCallback(f); }; CP.vfc = v.requestVideoFrameCallback(f); }
-  else { const f = () => { draw(); CP.raf = requestAnimationFrame(f); }; CP.raf = requestAnimationFrame(f); }
+  // 摄像头每来一帧画一次（同时数帧，录完报帧率）；有的手机原画面藏起来就不报新帧，那就跟着屏幕刷新画
+  let last = 0;
+  if (v.requestVideoFrameCallback) { const f = () => { last = performance.now(); C.frames++; draw(); CP.vfc = v.requestVideoFrameCallback(f); }; CP.vfc = v.requestVideoFrameCallback(f); }
+  const g = () => { if (performance.now() - last > 150) draw(); CP.raf = requestAnimationFrame(g); }; CP.raf = requestAnimationFrame(g);
   let tr = null; try { tr = cv.captureStream(30).getVideoTracks()[0]; } catch (e) { }
   if (!tr) { if (CP.vfc && v.cancelVideoFrameCallback) v.cancelVideoFrameCallback(CP.vfc); cancelAnimationFrame(CP.raf); CP.vfc = 0; CP.raf = 0; return null; }
   v.after(cv); v.classList.add('src');
@@ -942,8 +958,10 @@ function pipeStart(v, aspect, dz, cap) {
   return { track: tr, w: cv.width, h: cv.height };
 }
 const waitMeta = v => new Promise(res => { if (v.videoWidth) return res(); const t = setTimeout(res, 3000); v.addEventListener('loadedmetadata', () => { clearTimeout(t); setTimeout(res, 50); }, { once: true }); });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 const camRecording = () => !!(C.rec && C.rec.state === 'recording');
 function camClose() {
+  C.seq++;   // 还在开的摄像头作废
   if (camRecording()) { try { C.rec.stop(); } catch (e) { } }
   clearInterval(C.timer); stopStream();
   window.removeEventListener('resize', camRotate);
@@ -952,19 +970,63 @@ function camRotate() {   // 转了屏（横竖换了）：没在录就按新方�
   clearTimeout(C.rotT);
   C.rotT = setTimeout(() => { if (route.name === 'cam' && !camRecording() && (innerWidth > innerHeight) !== C.land) openCam().catch(camErr); }, 700);
 }
+const camSay = t => { const x = $('#caminfo'); if (x) x.textContent = t; };
 // 向摄像头要画面。iPhone 17 的前置（方形传感器）竖着拿也只给网页横画面，网页再裁成竖的就只剩中间一窄条、像放大了。
 // 所以要竖屏却拿到横的时，再试「方形」「4:3」，挑最高（竖着最宽）的那种再裁；挑中的记在这台设备上，下次直接用。
+// iPhone 上反复关了又开摄像头，新画面常常出不来、网页就卡住（WebKit 的老毛病）。所以：
+//   试画面只在同一路摄像头上改尺寸（applyConstraints），不再关了重开；
+//   真要重开（换前后、换横竖）时先空 0.6 秒；每一步都有时限，画面没出来就重开一次，再不行就说清楚怎么办。
 const camAudio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
 const camKey = vert => `${C.facing}-${vert ? 'v' : 'h'}-${LS.get('camQ', '4k')}-${innerWidth > innerHeight ? 'l' : 'p'}`;
-async function camTry(video) {
+// 等画面真的出来（有尺寸、开始走帧），最多 ms 毫秒；出来了返回 true
+function camFrames(v, ms) {
+  return new Promise(res => {
+    let done = false;
+    const fin = ok => { if (!done) { done = true; clearTimeout(t); res(ok); } };
+    const t = setTimeout(() => fin(!!v.videoWidth && v.readyState >= 2), ms);
+    if (v.requestVideoFrameCallback) { v.requestVideoFrameCallback(() => fin(true)); return; }
+    const chk = () => { if (done) return; if (v.videoWidth && v.readyState >= 2) fin(true); else setTimeout(chk, 100); };
+    chk();
+  });
+}
+// 打开摄像头（会先关掉旧的）。返回画面尺寸；这次打开已经作废（换了别的设置、离开了页面）返回 null
+async function camGet(req, my) {
+  for (let n = 0; n < 2; n++) {
+    stopStream();
+    const gap = (n ? 1200 : 600) - (Date.now() - C.stoppedAt); if (gap > 0) await sleep(gap);
+    if (my !== C.seq || !$('#live')) return null;
+    const slow = setTimeout(() => { if (my === C.seq) camSay('摄像头还没反应…第一次会问能不能用相机和麦克风，点「允许」；一直这样就在 Safari 里把这个网页划掉重开'); }, 6000);
+    let s;
+    try { s = await navigator.mediaDevices.getUserMedia({ video: Object.assign({ facingMode: C.facing, frameRate: { ideal: 30 } }, req), audio: camAudio }); }
+    catch (err) { if (my !== C.seq) return null; throw err; }
+    finally { clearTimeout(slow); }
+    const v = $('#live');
+    if (my !== C.seq || !v) { s.getTracks().forEach(x => x.stop()); return null; }
+    C.stream = s; v.srcObject = s; v.play().catch(() => { });
+    if (await camFrames(v, 4000)) return { w: v.videoWidth, h: v.videoHeight };
+    if (my !== C.seq) return null;
+    camSay('摄像头开了但没画面，正在重开一次…');
+  }
   stopStream();
-  C.stream = await navigator.mediaDevices.getUserMedia({ video: Object.assign({ facingMode: C.facing, frameRate: { ideal: 30 } }, video), audio: camAudio });
-  const v = $('#live'); if (!v) { stopStream(); return null; }
-  v.srcObject = C.stream; await v.play().catch(() => { }); await waitMeta(v);
-  return { w: v.videoWidth || 0, h: v.videoHeight || 0 };
+  throw new Error('开了两次都没有画面。请在 Safari 里把这个网页划掉（或关掉 Safari）再打开');
+}
+// 不关摄像头，只让它换一种尺寸（试方形、4:3 用）。换不了返回 null
+async function camResize(req, my) {
+  const v = $('#live'), tr = C.stream && C.stream.getVideoTracks()[0];
+  if (!v || !tr || !tr.applyConstraints) return null;
+  const old = v.videoWidth + 'x' + v.videoHeight;
+  try { await Promise.race([tr.applyConstraints(Object.assign({ frameRate: { ideal: 30 } }, req)), sleep(4000).then(() => { throw new Error('慢'); })]); }
+  catch (e) { return null; }
+  if (my !== C.seq) return null;
+  const s = tr.getSettings ? tr.getSettings() : {};
+  const same = s.width && s.height && (s.width + 'x' + s.height === old || s.height + 'x' + s.width === old);
+  if (!same) await new Promise(res => { const t = setTimeout(res, 1500); v.addEventListener('resize', () => { clearTimeout(t); setTimeout(res, 80); }, { once: true }); });
+  await camFrames(v, 1500);
+  return v.videoWidth ? { w: v.videoWidth, h: v.videoHeight } : null;
 }
 async function openCam() {
-  stopStream();
+  const my = ++C.seq;
+  pipeStop();
   const q = LS.get('camQ', '4k');
   const long = q === '720' ? 1280 : q === '1080' ? 1920 : 3840, short = q === '720' ? 720 : q === '1080' ? 1080 : 2160;
   const vert = LS.get('camOri', 'v') === 'v', zoom = +LS.get('camZoom', 1) || 1, aspect = vert ? 9 / 16 : 16 / 9;
@@ -978,30 +1040,34 @@ async function openCam() {
   };
   const fits = LS.get('camFit2', {}), key = camKey(vert), fit = fits[key];
   const first = fit || { width: { ideal: vert ? short : long }, height: { ideal: vert ? long : short }, aspectRatio: { ideal: aspect } };
-  const tell = (r, d) => `要 ${r.width.ideal}×${r.height.ideal}${r.aspectRatio ? '（比例 ' + (+r.aspectRatio.ideal).toFixed(2) + '）' : ''} → 给 ${d ? d.w + '×' + d.h : '打不开'}`;
+  const tell = (r, d) => `要 ${r.width.ideal}×${r.height.ideal}${r.aspectRatio ? '（比例 ' + (+r.aspectRatio.ideal).toFixed(2) + '）' : ''} → ${d ? '给 ' + d.w + '×' + d.h : '换不了'}`;
+  camSay('正在打开摄像头…');
   C.diag = [];
-  let cur = { req: first, d: await camTry(first) }; if (!cur.d) return;
+  let cur = { req: first, d: await camGet(first, my) }; if (!cur.d) return;
   C.diag.push(tell(first, cur.d));
   if (!fit) {
     let best = cur;
     if (score(cur.d) < 16 / 9 * 0.99) {
-      const info0 = $('#caminfo'); if (info0) info0.textContent = '相机给的画面方向不对，正在找竖着最宽的画面（第一次要几秒）…';
       const sq = q === '720' ? 960 : 1920, tq = q === '720' ? [1280, 960] : [1920, 1440];
       const tries = [[sq, sq, 1], [tq[0], tq[1], 4 / 3], [tq[1], tq[0], 3 / 4], [1440, 1080, 4 / 3], [1080, 1440, 3 / 4]];   // 方形、4:3、3:4
-      for (const [w, h, ar] of tries) {
+      const t0 = Date.now();
+      for (let i = 0; i < tries.length && Date.now() - t0 < 15000; i++) {
+        const [w, h, ar] = tries[i];
+        camSay(`相机给的画面是横的，正在找竖着最宽的画面（第 ${i + 1}/${tries.length} 种，只有第一次要试）…`);
         const req = { width: { ideal: w }, height: { ideal: h }, aspectRatio: { ideal: ar } };
-        let d = null; try { d = await camTry(req); } catch (e) { d = null; }
-        if (!$('#live')) return;
+        const d = await camResize(req, my);
+        if (my !== C.seq) return;
         C.diag.push(tell(req, d));
         if (!d) continue;
         cur = { req, d };
         if (score(d) > score(best.d) + 0.01) best = cur;
         if (score(best.d) >= 16 / 9 * 0.99) break;
       }
-      if (best !== cur) { cur = { req: best.req, d: await camTry(best.req) }; if (!cur.d) return; }
+      if (best !== cur) { const d = await camResize(best.req, my); if (my !== C.seq) return; cur = { req: best.req, d: d || cur.d }; }
     }
     fits[key] = best.req; LS.set('camFit2', fits);
   }
+  if (my !== C.seq) return;
   C.narrow = vert ? cur.d.w > cur.d.h * 1.03 : cur.d.h > cur.d.w * 1.03;   // 找完了还是横的（要竖屏时）
   if (PR.p && PR.p.gate) PR.p.gate.unhook();   // 换了摄像头：下次滚屏重新接上新的麦克风
   const v = $('#live'); if (!v) return stopStream();
@@ -1011,9 +1077,10 @@ async function openCam() {
   let lens = false;
   try {
     const caps = tr && tr.getCapabilities ? tr.getCapabilities() : {};
-    if (caps.zoom && caps.zoom.max >= 2) { lens = true; if (zoom !== 1) await tr.applyConstraints({ advanced: [{ zoom: Math.max(caps.zoom.min || 1, Math.min(caps.zoom.max, zoom)) }] }); }
+    if (caps.zoom && caps.zoom.max >= 2) { lens = true; if (zoom !== 1) await Promise.race([tr.applyConstraints(Object.assign({ frameRate: { ideal: 30 } }, cur.req, { advanced: [{ zoom: Math.max(caps.zoom.min || 1, Math.min(caps.zoom.max, zoom)) }] })), sleep(3000)]); }
   } catch (e) { lens = false; }
   await waitMeta(v);
+  if (my !== C.seq) return;
   const vw = v.videoWidth || 0, vh = v.videoHeight || 0;
   const off = vw && vh ? Math.abs(vw / vh - aspect) / aspect : 0;   // 相机给的比例和要的差多少
   let w = vw, h = vh, how = '';
@@ -1023,6 +1090,7 @@ async function openCam() {
     if (p) { C.out = new MediaStream([p.track, ...C.stream.getAudioTracks()]); w = p.w; h = p.h; const shape = vh > vw * 1.03 ? '竖' : vw > vh * 1.03 ? '横' : '方'; how = shape !== (vert ? '竖' : '横') ? `相机给的是 ${vw}×${vh}（${shape}的），网页裁成${vert ? '竖' : '横'}的` : zoom > 1 && !lens ? '2 倍是网页裁的' : '网页按比例裁过'; if (zoom > 1 && !lens && !how.startsWith('2')) how += '，2 倍也是网页裁的'; }
     else how = '这个浏览器裁不了画面，按相机给的录';
   }
+  C.w = w; C.h = h;
   const px = (w || 1080) * (h || 1920);
   C.bps = px >= 3840 * 2160 * 0.9 ? 24e6 : px >= 1920 * 1080 * 0.9 ? 10e6 : 5e6;
   const s = tr && tr.getSettings ? tr.getSettings() : {};
@@ -1034,7 +1102,7 @@ async function openCam() {
   const dg = $('#camdiag'); if (dg) dg.textContent = '相机信息（发我截图用）：' + C.diag.join('；') + `；网页版本 ${APP_V}`;
   const less = q === '4k' && !CP.cv && Math.max(s.width || vw, s.height || vh) < 3800 ? '（这台设备网页里最高只给到这些）' : '';
   const info = $('#caminfo');
-  if (info) info.textContent = `${w || '?'}×${h || '?'} ${vert ? '竖屏' : '横屏'}${zoom > 1 ? ' 2×' + (lens ? '（镜头）' : '') : ''} · ${C.facing === 'user' ? '前置' : '后置'}${less}${how ? ' · ' + how : ''}${C.narrow ? ' · iPhone 只给网页横画面，竖着只能裁中间；要更宽请选横屏，或用相机 App 录' : ''} · 字只在屏幕上，不会录进视频 · 网页 ${APP_V}`;
+  if (info) info.textContent = `${w || '?'}×${h || '?'} ${vert ? '竖屏' : '横屏'}${s.frameRate ? ' ' + Math.round(s.frameRate) + ' 帧' : ''}${zoom > 1 ? ' 2×' + (lens ? '（镜头）' : '') : ''} · ${C.facing === 'user' ? '前置' : '后置'}${less}${how ? ' · ' + how : ''}${C.narrow ? ' · iPhone 只给网页横画面，竖着只能裁中间；要更宽请选横屏，或用相机 App 录' : ''} · 字只在屏幕上，不会录进视频 · 网页 ${APP_V}`;
 }
 function pageCam(el) {
   const t = M.byId[route.arg];
@@ -1085,6 +1153,7 @@ function pageCam(el) {
     C.rec.ondataavailable = e => { if (e.data && e.data.size) C.chunks.push(e.data); };
     C.rec.onstop = () => camReview(t);
     C.rec.start(1000);
+    camCount();
     C.mark = await startMark(t, 'web');
     C.t0 = Date.now();
     $('#cshoot').classList.add('stop');
@@ -1104,6 +1173,12 @@ function pageCam(el) {
   openCam().catch(camErr);
   wake(true);
 }
+function camCount() {   // 数录像时摄像头每秒来几帧（裁画面时画布那边已经在数）
+  C.frames = 0; C.f0 = Date.now(); const v = $('#live');
+  if (CP.cv || !v || !v.requestVideoFrameCallback) return;
+  const f = () => { if (!camRecording()) return; C.frames++; v.requestVideoFrameCallback(f); };
+  v.requestVideoFrameCallback(f);
+}
 function camErr(err) {
   const x = $('#caminfo');
   const why = err && err.name === 'NotAllowedError' ? '没给摄像头和麦克风权限：Safari 地址栏左边「大小」→ 网站设置 → 相机、麦克风选允许' : '摄像头打不开：' + (err && err.message || err);
@@ -1111,6 +1186,7 @@ function camErr(err) {
 }
 async function camStop() {
   clearInterval(C.timer);
+  const secs = (Date.now() - (C.f0 || C.t0)) / 1000; C.fps = C.frames && secs > 1 ? Math.round(C.frames / secs) : 0;
   if (PR.p) PR.p.pause();
   if (C.mark) { await endMark(C.mark.mk); }
   try { C.rec.stop(); } catch (e) { }
@@ -1126,7 +1202,7 @@ function camReview(t) {
   const ext = /mp4/.test(type) ? 'mp4' : 'webm';
   const d = new Date(); const name = `${t.id}_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.${ext}`;
   const box = document.createElement('div'); box.className = 'review';
-  box.innerHTML = `<div class="row" style="border:0;color:#fff"><b>${esc(coverOf(t))}</b><span class="muted small">${(C.blob.size / 1e6).toFixed(0)} MB · ${fmtSec((Date.now() - C.t0) / 1000)}</span></div>
+  box.innerHTML = `<div class="row" style="border:0;color:#fff"><b>${esc(coverOf(t))}</b><span class="muted small">${C.w && C.h ? C.w + '×' + C.h + ' · ' : ''}${C.fps ? '每秒 ' + C.fps + ' 帧 · ' : ''}${(C.blob.size / 1e6).toFixed(0)} MB · ${fmtSec((Date.now() - C.t0) / 1000)}</span></div>
     <video src="${C.url}" controls playsinline></video>
     <div class="btns"><button class="btn gold" id="rsave">存到相册</button></div>
     <div class="btns"><button class="btn" id="rredo">重录</button><button class="btn" id="rdrop">不要了</button></div>
@@ -1208,6 +1284,287 @@ function pageSet(el) {
   $('#s-dev').addEventListener('change', e => { LS.set('dev', e.target.value.trim()); toast('记下了', 'ok'); });
   $('#s-sc').addEventListener('change', e => { LS.set('shortcut', e.target.value.trim()); toast('记下了', 'ok'); });
   $$('[data-q]', el).forEach(b => b.addEventListener('click', () => { LS.set('camQ', b.dataset.q); $$('[data-q]', el).forEach(x => x.classList.toggle('on', x === b)); }));
+}
+
+// ---------- 小窗提词（配手机自带相机录） ----------
+// iPhone 网页叠不到相机上，只有「画中画小窗」能浮在相机上面。网页在手机上把稿子现做成一段匀速滚动的字幕视频
+// （文字不出手机），放进画中画；相机录的是镜头，小窗不会录进去。说话才滚做不到（相机打开时网页在后台），
+// 只能匀速：开始前调好语速，小窗上可以暂停、退 15 秒。录像用相机自己的：30 帧、4K、人像、电影模式都在。
+const PIP = { W: 960, H: 720, fps: 30, v: null, url: '', key: '', secs: 0, seq: 0 };
+const pipCan = () => !!(window.VideoEncoder && window.VideoFrame);
+const pipLead = () => +LS.get('pipLead', 3);
+const BB = (...xs) => { let n = 0; for (const x of xs) n += x.length; const o = new Uint8Array(n); let p = 0; for (const x of xs) { o.set(x, p); p += x.length; } return o; };
+const U8 = (...a) => new Uint8Array(a);
+const U16 = n => U8(n >> 8 & 255, n & 255);
+const U32 = n => U8(n >>> 24 & 255, n >>> 16 & 255, n >>> 8 & 255, n & 255);
+// 一段话拆成能折行的小块：中文一个字一块，英文一个词（带后面的空格）一块；**粗体** 和 〔标记〕 换颜色
+function pipTokens(text) {
+  const out = []; let bold = false, mark = false;
+  for (const m of String(text).matchAll(/\*\*|[A-Za-z0-9][A-Za-z0-9'’\-.,!?;:%/&)"”]*\s*|\s+|[\s\S]/gu)) {
+    const s = m[0];
+    if (s === '**') { bold = !bold; continue; }
+    if (s === '〔') mark = true;
+    out.push({ s, st: mark ? 'mark' : bold ? 'bold' : '' });
+    if (s === '〕') mark = false;
+  }
+  return out;
+}
+const NOHEAD = /^[，。、；：！？）」』”’,.!?;:)\]》〕]/;
+function pipWrap(ctx, toks, maxW) {
+  const lines = []; let cur = [], w = 0;
+  for (const tk of toks) {
+    const sp = /^\s+$/.test(tk.s);
+    if (sp && !cur.length) continue;
+    const tw = ctx.measureText(tk.s).width, tw0 = ctx.measureText(tk.s.trimEnd()).width;
+    if (w + tw0 > maxW && cur.length && !NOHEAD.test(tk.s)) { lines.push(cur); cur = []; w = 0; if (sp) continue; }
+    cur.push({ s: tk.s, st: tk.st, x: w }); w += tw;
+  }
+  if (cur.length) lines.push(cur);
+  return lines;
+}
+const PIP_ZH = '-apple-system, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif';
+function pipLayout(ctx, blocks, lines) {
+  const { W, H } = PIP, lineH = H / lines, base = lineH / LINE_H;
+  const padX = Math.round(W * 0.05), maxW = W - padX * 2;
+  const out = [], bl = []; let y = 0;
+  blocks.forEach((b, i) => {
+    const fs = Math.round(b.type === 'tr' ? base * 0.62 : base);
+    const font = b.type === 'en' ? `${fs}px Georgia, "Times New Roman", serif` : `${fs}px ${PIP_ZH}`;
+    ctx.font = font;
+    const lh = fs * LINE_H, y0 = y;
+    y += b.type === 'tr' ? 0 : fs * 0.28;
+    for (const ln of pipWrap(ctx, pipTokens(b.text), maxW)) { out.push({ y, lh, fs, font, type: b.type, toks: ln, bi: i }); y += lh; }
+    y += fs * 0.28;
+    bl.push({ y0, y1: y });
+  });
+  return { lines: out, blocks: bl, padX, base };
+}
+// 每段按字数和语速分到时间（和提词页同一套估算：英文慢、段间停一下），读线匀速走过这一段
+function pipTimeline(blocks, lay, cpm, lead) {
+  const seg = []; let t = lead;
+  blocks.forEach((b, i) => { const { u, pause } = units(b); const d = Math.max(0.4, (u / (BASE_CPM / 60) + pause) * BASE_CPM / cpm); seg.push({ t0: t, t1: t + d, y0: lay.blocks[i].y0, y1: lay.blocks[i].y1 }); t += d; });
+  return { seg, end: t };
+}
+function pipY(tl, t) {
+  const sg = tl.seg; if (!sg.length) return 0;
+  if (t <= sg[0].t0) return sg[0].y0;
+  for (const s of sg) if (t < s.t1) return s.y0 + (s.y1 - s.y0) * (t - s.t0) / (s.t1 - s.t0);
+  return sg[sg.length - 1].y1;
+}
+function pipDraw(ctx, lay, tl, t, dur, grad) {
+  const { W, H } = PIP, readY = Math.round(H * 0.3);
+  ctx.globalAlpha = 1; ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+  const y = pipY(tl, t), off = readY - y;
+  const cb = lay.blocks.findIndex(b => y >= b.y0 && y < b.y1);
+  for (const ln of lay.lines) {
+    const top = ln.y + off; if (top > H || top + ln.lh < 0) continue;
+    ctx.font = ln.font; ctx.globalAlpha = ln.bi === cb ? 1 : 0.42;
+    const by = top + ln.lh / 2 + ln.fs * 0.36;
+    for (const tk of ln.toks) {
+      ctx.fillStyle = tk.st === 'bold' ? '#6fd0ff' : tk.st === 'mark' ? '#d9ccff' : ln.type === 'en' ? '#ffd65c' : ln.type === 'tr' ? '#a9b4c2' : '#f4f4f6';
+      ctx.fillText(tk.s, lay.padX + tk.x, by);
+    }
+  }
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = grad.top; ctx.fillRect(0, 0, W, 36);
+  ctx.fillStyle = grad.bot; ctx.fillRect(0, H - 60, W, 60);
+  ctx.fillStyle = 'rgba(111,208,255,.35)'; ctx.fillRect(0, readY - 1, W, 2);
+  ctx.fillStyle = '#6fd0ff'; ctx.beginPath(); ctx.moveTo(6, readY - 13); ctx.lineTo(24, readY); ctx.lineTo(6, readY + 13); ctx.fill();
+  const lead = tl.seg.length ? tl.seg[0].t0 : 0;
+  if (t < lead) {   // 开头倒数
+    const big = Math.min(150, readY - 40);   // 写在读线上面那块空地方，不压字
+    ctx.font = `bold ${big}px ${PIP_ZH}`; ctx.fillStyle = '#ffd65c'; ctx.textAlign = 'right';
+    ctx.fillText(String(Math.ceil(lead - t)), W - 36, readY - 24); ctx.textAlign = 'left';
+  }
+  if (t >= tl.end) { ctx.font = `${Math.round(lay.base)}px ${PIP_ZH}`; ctx.fillStyle = '#ffd65c'; ctx.textAlign = 'center'; ctx.fillText('— 完 —', W / 2, readY + lay.base * 1.6); ctx.textAlign = 'left'; }
+  ctx.font = `28px ${PIP_ZH}`; ctx.fillStyle = '#8b919c'; ctx.textAlign = 'right';
+  ctx.fillText('剩 ' + fmtSec(Math.max(0, tl.end - t)), W - 16, H - 16); ctx.textAlign = 'left';
+}
+// Annex B（00 00 01 分隔）拆成一个个 NAL
+function pipNals(b) {
+  const out = []; let i = 0, s = -1;
+  while (i + 3 <= b.length) {
+    if (b[i] === 0 && b[i + 1] === 0 && (b[i + 2] === 1 || (b[i + 2] === 0 && b[i + 3] === 1))) {
+      const k = b[i + 2] === 1 ? 3 : 4; if (s >= 0) out.push(b.subarray(s, i)); i += k; s = i;
+    } else i++;
+  }
+  if (s >= 0) out.push(b.subarray(s));
+  return out;
+}
+// 拼一个最简单的 MP4：一条 H.264 视频轨，moov 在前
+function pipMp4(sm, avcC, W, H, TS) {
+  const s4 = s => U8(...[...s].map(c => c.charCodeAt(0)));
+  const box = (t, ...xs) => { const b = BB(...xs); return BB(U32(8 + b.length), s4(t), b); };
+  const full = (t, v, f, ...xs) => box(t, U8(v, f >> 16 & 255, f >> 8 & 255, f & 255), ...xs);
+  const Z = n => new Uint8Array(n);
+  const mx = BB(U32(0x10000), U32(0), U32(0), U32(0), U32(0x10000), U32(0), U32(0), U32(0), U32(0x40000000));
+  const total = sm.reduce((a, s) => a + s.dur, 0), ms = Math.round(total * 1000 / TS);
+  const runs = []; for (const s of sm) { const r = runs[runs.length - 1]; if (r && r[1] === s.dur) r[0]++; else runs.push([1, s.dur]); }
+  const keys = []; sm.forEach((s, i) => { if (s.key) keys.push(i + 1); });
+  const avc1 = box('avc1', Z(6), U16(1), Z(16), U16(W), U16(H), U32(0x480000), U32(0x480000), U32(0), U16(1), Z(32), U16(0x18), U16(0xffff), box('avcC', avcC));
+  const moov = off => box('moov',
+    full('mvhd', 0, 0, U32(0), U32(0), U32(1000), U32(ms), U32(0x10000), U16(0x100), Z(10), mx, Z(24), U32(2)),
+    box('trak',
+      full('tkhd', 0, 3, U32(0), U32(0), U32(1), U32(0), U32(ms), Z(8), U16(0), U16(0), U16(0), U16(0), mx, U32(W << 16), U32(H << 16)),
+      box('mdia',
+        full('mdhd', 0, 0, U32(0), U32(0), U32(TS), U32(total), U16(0x55c4), U16(0)),
+        full('hdlr', 0, 0, U32(0), s4('vide'), Z(12), s4('VideoHandler'), U8(0)),
+        box('minf',
+          full('vmhd', 0, 1, Z(8)),
+          box('dinf', full('dref', 0, 0, U32(1), full('url ', 0, 1))),
+          box('stbl',
+            full('stsd', 0, 0, U32(1), avc1),
+            full('stts', 0, 0, U32(runs.length), ...runs.map(r => BB(U32(r[0]), U32(r[1])))),
+            full('stss', 0, 0, U32(keys.length), ...keys.map(U32)),
+            full('stsc', 0, 0, U32(1), U32(1), U32(sm.length), U32(1)),
+            full('stsz', 0, 0, U32(0), U32(sm.length), ...sm.map(s => U32(s.b.length))),
+            full('stco', 0, 0, U32(1), U32(off)))))));
+  const ftyp = box('ftyp', s4('isom'), U32(512), s4('isom'), s4('iso2'), s4('avc1'), s4('mp41'));
+  const off = ftyp.length + moov(0).length + 8, data = sm.reduce((a, s) => a + s.b.length, 0);
+  return new Blob([ftyp, moov(off), U32(8 + data), s4('mdat'), ...sm.map(s => s.b)], { type: 'video/mp4' });
+}
+// 把稿子做成滚动字幕视频（H.264 MP4）。在手机上编码，3 分钟的稿子一般十来秒
+async function pipMake(blocks, opt, prog, alive) {
+  const { W, H, fps } = PIP, TS = fps * 1000;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const ctx = cv.getContext('2d', { alpha: false }); ctx.textBaseline = 'alphabetic';
+  const lay = pipLayout(ctx, blocks, opt.lines), tl = pipTimeline(blocks, lay, opt.cpm, opt.lead);
+  const grad = { top: ctx.createLinearGradient(0, 0, 0, 36), bot: ctx.createLinearGradient(0, H - 60, 0, H) };
+  grad.top.addColorStop(0, '#000'); grad.top.addColorStop(1, 'rgba(0,0,0,0)'); grad.bot.addColorStop(0, 'rgba(0,0,0,0)'); grad.bot.addColorStop(1, '#000');
+  const dur = tl.end + 3, n = Math.ceil(dur * fps);
+  let cfg = null;
+  for (const c of ['avc1.42E01F', 'avc1.4D401F', 'avc1.640028']) for (const fmt of ['avc', 'annexb']) {
+    if (cfg) break;
+    const x = { codec: c, width: W, height: H, bitrate: 1_000_000, framerate: fps, avc: { format: fmt } };
+    try { if ((await VideoEncoder.isConfigSupported(x)).supported) cfg = x; } catch (e) { }
+  }
+  if (!cfg) throw new Error('这个浏览器编不了 H.264 视频');
+  const out = []; let desc = null, bad = null;
+  const enc = new VideoEncoder({
+    output: (c, meta) => {
+      const d = meta && meta.decoderConfig && meta.decoderConfig.description;
+      if (d && !desc) desc = new Uint8Array(ArrayBuffer.isView(d) ? d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength) : d.slice(0));
+      const b = new Uint8Array(c.byteLength); c.copyTo(b); out.push({ b, ts: c.timestamp, key: c.type === 'key' });
+    },
+    error: e => { bad = e; },
+  });
+  enc.configure(cfg);
+  try {
+    for (let i = 0; i < n; i++) {
+      if (bad) throw bad;
+      if (!alive()) return null;
+      pipDraw(ctx, lay, tl, i / fps, dur, grad);
+      const fr = new VideoFrame(cv, { timestamp: Math.round(i * 1e6 / fps), duration: Math.round(1e6 / fps) });
+      enc.encode(fr, { keyFrame: i % (fps * 2) === 0 }); fr.close();
+      while (enc.encodeQueueSize > 6) await sleep(4);
+      if (i % 15 === 0) { prog(i / n); await sleep(0); }
+    }
+    await enc.flush();
+  } finally { try { enc.close(); } catch (e) { } }
+  if (bad) throw bad;
+  if (!out.length) throw new Error('编出来是空的');
+  // 编码器给的是 Annex B：自己拼 avcC、改成长度前缀
+  let avcC = desc, sm;
+  if (!avcC) {
+    let sps = null, pps = null;
+    sm = out.map(o => {
+      const parts = [];
+      for (const nal of pipNals(o.b)) {
+        const ty = nal[0] & 31;
+        if (ty === 7) { sps = sps || nal; continue; } if (ty === 8) { pps = pps || nal; continue; } if (ty === 9) continue;
+        parts.push(U32(nal.length), nal);
+      }
+      return Object.assign({}, o, { b: BB(...parts) });
+    });
+    if (!sps || !pps) throw new Error('编码器没给 SPS/PPS');
+    avcC = BB(U8(1, sps[1], sps[2], sps[3], 0xff, 0xe1), U16(sps.length), sps, U8(1), U16(pps.length), pps);
+  } else sm = out;
+  sm.forEach((s, i) => { const nx = sm[i + 1]; s.dur = Math.max(1, Math.round(((nx ? nx.ts : s.ts + 1e6 / fps) - s.ts) * TS / 1e6)); });
+  return { blob: pipMp4(sm, avcC, W, H, TS), secs: dur, frames: sm.length };
+}
+function pagePip(el) {
+  const t = M.byId[route.arg];
+  if (!t) { location.hash = 'today'; return; }
+  closeSheet();   // 这页自己有「录完了」，别让别的页弹出来的那张挡着
+  const seg = (id, cur, opts) => `<div class="seg" id="${id}">${opts.map(([v, l]) => `<button data-v="${v}" class="${String(cur) === v ? 'on' : ''}">${l}</button>`).join('')}</div>`;
+  el.innerHTML = topBar(`${t.id} · 小窗提词`, '', '#t/' + encodeURIComponent(t.id)) + `<div class="wrap pip">
+    <div class="small muted" style="margin:2px 2px 10px">用手机自带的相机录（30 帧、4K、人像和电影模式都能用），稿子在画中画小窗里滚，浮在相机上面，不会录进视频。</div>
+    <div class="pipbox" id="pipbox"><div class="pipwait" id="pipwait">正在准备…</div></div>
+    <div class="row2"><button class="btn gold big" id="pipgo" disabled>⧉ 开小窗</button></div>
+    <div id="pippend"></div>
+    <div class="card"><div class="more" id="pipset">
+      <div class="r"><label>语速 <input type="range" min="150" max="380" step="5" value="${P.cpm}" id="scpm"><span class="v" id="scpm-v">${P.cpm}</span></label></div>
+      <div class="r"><label>行数 <input type="range" min="3" max="10" step="1" value="${P.lines}" id="slines"><span class="v" id="slines-v">${P.lines}</span></label></div>
+      <div class="r"><span class="lab">开头倒数</span>${seg('slead', pipLead(), [['0', '不要'], ['3', '3 秒'], ['5', '5 秒'], ['8', '8 秒']])}</div>
+      <div class="small muted">改了会自动重做小窗视频。语速按你平时说话调，和提词页是同一个。</div></div></div>
+    <ol class="steps card">
+      <li>点「开小窗」。小窗浮起来后，上滑回桌面，打开相机，切到「视频」。</li>
+      <li>把小窗拖到屏幕最上面、靠近前置镜头；两根手指捏开能放大。</li>
+      <li>先按相机的录像键，再点一下小窗、按 ▶，开头有倒数。小窗上能暂停、退 15 秒。</li>
+      <li>录完回到这里点「录完了」，视频照常隔空投送或插线进电脑，按时间归到这条。</li>
+    </ol></div>`;
+  const box = $('#pipbox'), go = $('#pipgo'), wait = $('#pipwait');
+  if (!pipCan()) { wait.textContent = '这台设备的浏览器做不了小窗视频（iPhone 要 iOS 17 以上的 Safari）。可以用「提词」页，或「开录·用相机」。'; return; }
+  const blocks = promptBlocks(t);
+  const make = async () => {
+    const key = JSON.stringify([t.id, P.cpm, P.lines, pipLead(), blocks.map(b => b.text).join('\n').length, A.data && A.data.gen]);
+    if (PIP.key === key && PIP.v) return show();
+    const my = ++PIP.seq; go.disabled = true;
+    if (PIP.v) { PIP.v.remove(); } box.innerHTML = ''; box.appendChild(wait); wait.textContent = '正在把稿子做成小窗视频… 0%';
+    try {
+      const r = await pipMake(blocks, { cpm: P.cpm, lines: P.lines, lead: pipLead() }, f => { if (my === PIP.seq) wait.textContent = `正在把稿子做成小窗视频… ${Math.round(f * 100)}%`; }, () => my === PIP.seq && route.name === 'pip');
+      if (!r || my !== PIP.seq) return;
+      if (PIP.url) URL.revokeObjectURL(PIP.url);
+      PIP.url = URL.createObjectURL(r.blob); PIP.key = key; PIP.secs = r.secs;
+      const v = document.createElement('video');
+      v.className = 'pipv'; v.muted = true; v.playsInline = true; v.controls = true; v.preload = 'auto';
+      v.setAttribute('playsinline', ''); v.setAttribute('muted', ''); v.setAttribute('autopictureinpicture', '');
+      v.src = PIP.url; PIP.v = v;
+      show();
+    } catch (err) { if (my === PIP.seq) wait.textContent = '小窗视频没做成：' + (err && err.message || err); }
+  };
+  const show = () => {
+    const v = PIP.v; if (!v || route.name !== 'pip') return;
+    box.innerHTML = ''; box.appendChild(v);
+    const cap = document.createElement('div'); cap.className = 'small muted'; cap.style.marginTop = '6px';
+    cap.textContent = `做好了：${fmtSec(PIP.secs)} · 每秒 30 帧 · 语速 ${P.cpm} · ${P.lines} 行`;
+    box.appendChild(cap);
+    go.disabled = false;
+  };
+  let tm = 0; const later = () => { clearTimeout(tm); tm = setTimeout(make, 700); };
+  const root = $('#pipset');
+  $('#scpm', root).addEventListener('input', e => { P.cpm = +e.target.value; LS.set('cpm', P.cpm); $('#scpm-v', root).textContent = P.cpm; later(); });
+  $('#slines', root).addEventListener('input', e => { P.lines = +e.target.value; LS.set('pLines', P.lines); $('#slines-v', root).textContent = P.lines; later(); });
+  $('#slead', root).addEventListener('click', e => { const b = e.target.closest('button[data-v]'); if (!b) return; LS.set('pipLead', +b.dataset.v); $$('#slead button').forEach(x => x.classList.toggle('on', x === b)); later(); });
+  go.addEventListener('click', async () => {
+    const v = PIP.v; if (!v) return;
+    try {   // 要在点按钮的这一下里直接开，iPhone 才肯
+      if (document.pictureInPictureElement !== v) {
+        if (v.requestPictureInPicture) await v.requestPictureInPicture();
+        else if (v.webkitSupportsPresentationMode && v.webkitSupportsPresentationMode('picture-in-picture')) v.webkitSetPresentationMode('picture-in-picture');
+        else throw new Error('这个浏览器开不了画中画');
+      }
+    } catch (err) { return toast('小窗开不了：' + (err && err.message || err), 'err'); }
+    if (!A.pend) { const m = await startMark(t, 'cam'); A.pend = m; LS.set('pend', m); }
+    pend();
+    const sc = LS.get('shortcut', '');
+    if (sc) setTimeout(() => { location.href = 'shortcuts://run-shortcut?name=' + encodeURIComponent(sc); }, 600);
+  });
+  const pend = () => {
+    const x = $('#pippend'); if (!x) return;
+    const p = A.pend;
+    x.innerHTML = p ? `<div class="card"><div class="small muted">${hm(p.t0)} 记下开录 ${esc(p.id)}${p.id !== t.id ? '（不是这条）' : ''}，录完点这里：</div>
+      <div class="btns" style="margin-top:8px"><button class="btn" id="pipvoid">这次不算</button><button class="btn red" id="pipdone">■ 录完了</button></div></div>` : '';
+    const fin = async kind => {
+      const q = A.pend; if (!q) return pend();
+      if (kind === 'void') await voidMark(q.mk); else await endMark(q.mk);
+      A.pend = null; LS.del('pend'); updatePendBadge(); pend();
+      toast(kind === 'void' ? '这次不算，已作废' : `记下了：${hm(q.t0)}–${hm(nowSec())} 录的归到 ${q.id}`, 'ok');
+    };
+    if (p) { $('#pipvoid').addEventListener('click', () => fin('void')); $('#pipdone').addEventListener('click', () => fin('done')); }
+  };
+  pend();
+  make();
 }
 
 // ---------- 点击 ----------

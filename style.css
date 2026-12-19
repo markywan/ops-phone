@@ -264,3 +264,20 @@ h1 .who-tags, .c .who-tags { margin-left: 6px; }
 .sync-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
 .sync-actions .btn, .sync-form .btn { min-height: 44px; }
 .sync-note { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+/* 选稿与逐段对照 */
+.drafts { --draft-color: var(--navy); --draft-bg: var(--card); --draft-mute: var(--mute); margin: 0 0 14px; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--draft-bg); }
+.draft-pick { display: inline-flex; gap: 4px; padding: 3px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
+.draft-pick button { border: 0; padding: 8px 18px; font: inherit; font-size: 15px; font-weight: 600; color: var(--ink); background: none; border-radius: 7px; cursor: pointer; }
+.draft-pick button[aria-pressed=true] { color: white; background: var(--draft-color); }
+.draft-hint { font-size: 13px; color: var(--draft-mute); margin: 8px 0 2px; }
+.drafts summary { color: var(--draft-color); font-size: 14px; cursor: pointer; padding: 6px 0; font-weight: 600; }
+.draft-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px 20px; padding: 12px 0; border-top: 1px solid var(--line); }
+.draft-pair strong { grid-column: 1/-1; font-size: 14px; }
+.draft-pair p, .draft-original { margin: 0; font-size: 15px; line-height: 1.8; white-space: pre-line; overflow-wrap: anywhere; }
+.draft-pair p b:first-child { color: var(--draft-color); margin-right: 10px; font-size: 13px; }
+.draft-pair p:last-child b:first-child { color: #6a4bc4; }
+@media (max-width: 700px) {
+  .draft-pick { display: flex; }
+  .draft-pick button { flex: 1; padding: 9px 3px; }
+  .draft-pair { grid-template-columns: 1fr; }
+}

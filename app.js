@@ -178,7 +178,7 @@ async function refresh(quiet) {
   } else renderTop();
 }
 
-const APP_V = '12-19b';   // 和 sw.js 的 V 一起改，页面上显示，方便看手机是不是新版
+const APP_V = '12-19d';   // 和 sw.js 的 V 一起改，页面上显示，方便看手机是不是新版
 async function boot() {
   if ('serviceWorker' in navigator) {
     // 新版装好接手时自动刷新一次（在边看边录页、正在滚稿就不刷，下次打开再换）
@@ -415,6 +415,37 @@ function isEnglishLine(l) {
   const cjk = (s.match(/[㐀-鿿]/g) || []).length;
   return (letters >= 6 && cjk <= 2) || (letters > 12 && letters > cjk * 3);
 }
+// 选中的正文用于提词，展开对照不改变选择。
+function readingScript(id) {
+  const main = M.scripts[id], g = main?.gemini;
+  if (!g || ov(id).scriptRev !== g.rev) return main;
+  return { ...main, ...g, meta: { ...main.meta, tips: g.tips, est_seconds: null } };
+}
+function readingLabel(id) {
+  const sc = readingScript(id);
+  return sc?.gemini ? (sc.rev === sc.gemini.rev ? 'Gemini 版 · ' : 'Codex 定稿 · ') : '';
+}
+function scriptChoices(t, sc) {
+  if (!sc?.gemini) return '';
+  const main = M.scripts[t.id], g = sc.gemini;
+  const pick = (v, label) => `<button data-act="choose-script" data-id="${esc(t.id)}" data-rev="${esc(v.rev)}" aria-pressed="${v.rev === sc.rev}">${label}</button>`;
+  const parts = s => {
+    const p = s.body.split('\n\n### ')[0].split('\n\n'), first = p.findIndex(x => x.includes('\n（'));
+    return [p[1], p[2], p.slice(3, first).join('\n'), p.slice(first, -2), p[p.length - 2]];
+  };
+  const a = parts(main), b = parts(g);
+  const pair = (label, x, y) => `<div class="draft-pair"><strong>${label}</strong><p><b>Codex</b>${inline(x)}</p><p><b>Gemini</b>${inline(y)}</p></div>`;
+  const compare = ['这期教什么', '结尾预告', '场景引入'].map((title, i) => pair(title, a[i], b[i])).join('')
+    + a[3].map((line, i) => line === b[3][i] ? '' : pair(line.includes('\n（') ? '英文示范' : '教学衔接', line, b[3][i])).join('')
+    + pair('实用收尾', a[4], b[4]);
+  return `<div class="drafts">
+    <div class="draft-pick" role="group" aria-label="选择录制稿">${pick(main, 'Codex 定稿')}${pick(g, 'Gemini 版')}</div>
+    <div class="draft-hint">提词跟随所选版本 · ${esc(g.source)}</div>
+    <details><summary>对照两版差异</summary>${compare}</details>
+    ${g.earlier ? `<details><summary>查看 Gemini 早期完整试写稿</summary><div class="draft-original">${inline(g.earlier)}</div></details>` : ''}
+  </div>`;
+}
+
 function scriptBlocks(body) {
   const out = [];
   (body || '').split('\n').forEach(raw => {
@@ -442,7 +473,7 @@ function promptBlocks(t) {
     return out;
   }
   const sc = M.scripts[t.id];
-  if (sc) return scriptBlocks(sc.body);
+  if (sc) return scriptBlocks(readingScript(t.id).body);
   return [{ type: 'zh', text: '〔这条的文案还没写好，先按选题信息讲〕' }, { type: 'zh', text: t.scene || '' },
     ...(t.wrong ? [{ type: 'en', text: t.wrong }, { type: 'tr', text: '（常见错句）' }] : []),
     ...(t.english || []).map(e => ({ type: 'en', text: e }))].filter(b => b.text);
@@ -885,14 +916,14 @@ function pageAll(el) {
   draw();
 }
 
-const fieldNames = { note: '备注', date: '排期', retake: '重录', bestTake: '最佳遍次', readRev: '已读版本' };
+const fieldNames = { note: '备注', date: '排期', retake: '重录', bestTake: '最佳遍次', readRev: '已读版本', scriptRev: '录制稿' };
 function syncTopic(t, sc) {
   const o = ov(t.id);
   const pub = platsOf(t).map(p => {
     const a = pubFor(t, p);
     return a.date ? esc(p + (a.follow ? ' 随抖音' : '') + (a.sched ? ' 定时 ' + a.sched.replace('T', ' ') : ' 已登记 ' + a.date)) : '';
   }).filter(Boolean);
-  return `<div class="card sync-topic"><h2>拍摄进度 <span class="n">${sc?.rev ? o.readRev === sc.rev ? '这版已读' : o.readRev ? '正文已更新' : '未标已读' : ''}</span></h2>
+  return `<div class="card sync-topic"><h2>拍摄进度 <span class="n">${sc?.rev ? o.readRev === sc.rev ? '这版已读' : o.readRev && !sc.gemini ? '正文已更新' : '未标已读' : ''}</span></h2>
     <div class="small">${o.retake ? '需要重录 · ' : ''}${o.bestTake ? '已选最佳遍次 · ' : ''}${fi(t).raw} 段在电脑</div>
     ${o.note ? `<p class="sync-note">${esc(o.note)}</p>` : ''}
     ${pub.length ? `<div class="small muted">${pub.join(' · ')}</div>` : ''}
@@ -941,7 +972,10 @@ async function editFields(t, patch) {
 }
 function syncConflicts() {
   return A.events.filter(e => e.conflict).map(e => {
-    const text = v => v === true ? '需要' : v === false ? '不需要' : v || '未设置';
+    const sc = M.scripts[e.id];
+    const text = v => e.key === 'scriptRev' && v
+      ? v === sc?.gemini?.rev ? 'Gemini 版' : v === sc?.rev ? 'Codex 定稿' : '旧版稿件'
+      : v === true ? '需要' : v === false ? '不需要' : v || '未设置';
     return `<div class="card sync-topic"><h2>${esc(e.id)} · ${esc(fieldNames[e.key])}有冲突</h2>
       <p class="sync-note">本机　${esc(text(e.value))}</p><p class="sync-note">电脑　${esc(text(remoteValue(e.id, e.key)))}</p>
       <div class="sync-actions"><button class="btn" data-act="resolve" data-key="${eventId(e)}">用电脑的</button>
@@ -960,7 +994,7 @@ async function resolveMobile(d) {
 function pageTopic(el) {
   const t = M.byId[route.arg];
   if (!t) { el.innerHTML = topBar('找不到这条', '', '#today') + '<div class="wrap"><div class="card"><div class="empty">电脑上可能删了或改了编号。</div></div></div>'; return; }
-  const sc = t.kind === 'sub' ? null : M.scripts[t.id];
+  const sc = t.kind === 'sub' ? null : readingScript(t.id);
   const ref = t.kind === 'sub' ? M.byId[t.refId] : null;
   const refSc = ref && M.scripts[ref.id];
   const meta = (sc && sc.meta) || {};
@@ -974,6 +1008,7 @@ function pageTopic(el) {
     <div class="head"><h1>${esc(t.title || coverOf(t))}${whoTags(t, true)}</h1>
       <span class="cover">封面：${esc(coverOf(t))}${meta.cover_sub ? ' ／ ' + esc(meta.cover_sub) : ''}</span>
       <div class="chips" style="margin-top:8px">${[t.cat, t.sub, t.level, t.material].filter(Boolean).map(x => `<span class="chip">${esc(x)}</span>`).join('')}<span class="chip">约 ${fmtSec(secs)}</span>${chips(t, true)}</div></div>
+    ${scriptChoices(t, sc)}
     <div class="acts">
       <a class="btn gold" href="#pip/${esc(t.id)}"><span>⧉</span>小窗提词·相机录</a>
       <a class="btn" href="#cam/${esc(t.id)}"><span>◎</span>边看边录</a>
@@ -1054,7 +1089,7 @@ function pagePrompt(el) {
   if (!t) { location.hash = 'today'; return; }
   const live = A.pend && A.pend.id === t.id;
   el.innerHTML = `<div class="pr">
-    <div class="pr-top"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${whoTags(t)}${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="p-left"></span></div>
+    <div class="pr-top"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${readingLabel(t.id) || whoTags(t)}${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="p-left"></span></div>
     <div class="prompter ${P.mirror ? 'mirror' : ''}" id="prompter"><div class="face hidden"></div><div class="readline"></div><div class="fade-top"></div><div class="fade-bot"></div><div class="prompter-inner"></div><div class="pst"></div></div>
     <div class="pr-bar">
       <div class="r">
@@ -1300,7 +1335,7 @@ function pageCam(el) {
     <video class="live" id="live" playsinline muted autoplay></video>
     <div class="prompter" id="prompter"><div class="face hidden"></div><div class="readline"></div><div class="fade-top"></div><div class="fade-bot"></div><div class="prompter-inner"></div><div class="pst"></div></div>
     <div class="pr-bar">
-      <div class="r"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${whoTags(t)}${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="ctime">0:00</span></div>
+      <div class="r"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${readingLabel(t.id) || whoTags(t)}${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="ctime">0:00</span></div>
       <div class="more ${LS.get('camMore', false) ? '' : 'hidden'}" id="cmore">${promptSettings('cam')}<div class="small" id="camdiag" style="color:#8b919c;line-height:1.5"></div><button class="btn sm" id="camrefit">重新找最宽的画面</button></div>
       <div class="r camopts"><div class="seg" id="cori">${[['v', '竖屏'], ['h', '横屏']].map(([v, l]) => `<button data-v="${v}" class="${LS.get('camOri', 'v') === v ? 'on' : ''}">${l}</button>`).join('')}</div>
         <div class="seg" id="czoom">${[['1', '1×'], ['2', '2×']].map(([v, l]) => `<button data-v="${v}" class="${String(LS.get('camZoom', 1)) === v ? 'on' : ''}">${l}</button>`).join('')}</div></div>
@@ -1810,7 +1845,7 @@ function pagePip(el) {
   if (!t) { location.hash = 'today'; return; }
   closeSheet();   // 这页自己有「录完了」，别让别的页弹出来的那张挡着
   const seg = (id, cur, opts) => `<div class="seg" id="${id}">${opts.map(([v, l]) => `<button data-v="${v}" class="${String(cur) === v ? 'on' : ''}">${l}</button>`).join('')}</div>`;
-  el.innerHTML = topBar(`${t.id} · 小窗提词`, '', '#t/' + encodeURIComponent(t.id)) + `<div class="wrap pip">
+  el.innerHTML = topBar(`${t.id} · ${readingLabel(t.id)}小窗提词`, '', '#t/' + encodeURIComponent(t.id)) + `<div class="wrap pip">
     <div class="small muted" style="margin:2px 2px 10px">用手机自带的相机录（30 帧、4K、人像和电影模式都能用），稿子在画中画小窗里滚，浮在相机上面，不会录进视频。</div>
     <div class="pipbox" id="pipbox"><div class="pipwait" id="pipwait">正在准备…</div></div>
     <div class="row2"><button class="btn gold big" id="pipgo" disabled>⧉ 开小窗</button></div>
@@ -1830,7 +1865,7 @@ function pagePip(el) {
   if (!pipCan()) { wait.textContent = '这台设备的浏览器做不了小窗视频（iPhone 要 iOS 17 以上的 Safari）。可以用「提词」页，或「开录·用相机」。'; return; }
   const blocks = promptBlocks(t);
   const make = async () => {
-    const key = JSON.stringify([t.id, P.cpm, P.lines, pipLead(), blocks.map(b => b.text).join('\n').length, A.data && A.data.gen]);
+    const key = JSON.stringify([t.id, readingScript(t.id)?.rev, P.cpm, P.lines, pipLead(), blocks.map(b => b.text).join('\n').length, A.data && A.data.gen]);
     if (PIP.key === key && PIP.v) return show();
     const my = ++PIP.seq; go.disabled = true;
     if (PIP.v) { PIP.v.remove(); } box.innerHTML = ''; box.appendChild(wait); wait.textContent = '正在把稿子做成小窗视频… 0%';
@@ -1936,7 +1971,10 @@ const ACT = {
   'lan-send': () => sendLocal(false),
   recover: (e, d) => recoverTake(d.mk),
   'edit-progress': (e, d) => editProgress(d.id),
-  read: async (e, d) => { if (await editFields(M.byId[d.id], { readRev: M.scripts[d.id].rev })) render(); },
+  'choose-script': async (e, d) => {
+    if (readingScript(d.id)?.rev !== d.rev && await editFields(M.byId[d.id], { scriptRev: d.rev })) render();
+  },
+  read: async (e, d) => { if (await editFields(M.byId[d.id], { readRev: readingScript(d.id).rev })) render(); },
   resolve: (e, d) => resolveMobile(d),
   rec: (e, d) => { const t = M.byId[d.id]; if (t) recWithCamera(t); },
   penddone: () => pendFinish('done'),

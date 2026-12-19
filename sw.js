@@ -2,7 +2,7 @@
 // 网页文件：有网先取新的（最多等 2.5 秒，取不到或太慢就用存下的），这样新版推上去以后手机打开一次就换新；
 // data.bin（加密的排期和文案）先取新的、取不到用存下的。
 // 改了网页文件就把 V 改一下（app.js 里的 APP_V 也跟着改），手机下次打开会换新的。
-const V = 'kb-2026-12-20a';
+const V = 'kb-2026-12-20b';
 const SHELL = ['./', 'index.html', 'app.js', 'style.css', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {

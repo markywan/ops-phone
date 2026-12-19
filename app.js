@@ -178,7 +178,7 @@ async function refresh(quiet) {
   } else renderTop();
 }
 
-const APP_V = '12-20a';   // 和 sw.js 的 V 一起改，页面上显示，方便看手机是不是新版
+const APP_V = '12-20b';   // 和 sw.js 的 V 一起改，页面上显示，方便看手机是不是新版
 async function boot() {
   if ('serviceWorker' in navigator) {
     // 新版装好接手时自动刷新一次（在边看边录页、正在滚稿就不刷，下次打开再换）
@@ -1209,7 +1209,7 @@ async function camGet(req, my) {
     stopStream();
     const gap = (n ? 1200 : 600) - (Date.now() - C.stoppedAt); if (gap > 0) await sleep(gap);
     if (my !== C.seq || !$('#live')) return null;
-    const slow = setTimeout(() => { if (my === C.seq) camSay('摄像头还没反应…第一次会问能不能用相机和麦克风，点「允许」；一直这样就在 Safari 里把这个退出后重开预览'); }, 6000);
+    const slow = setTimeout(() => { if (my === C.seq) camSay('等待相机和麦克风授权。已允许但没有画面时，点「重开预览」或左上角「退出」。'); }, 6000);
     let s;
     try { s = await navigator.mediaDevices.getUserMedia({ video: Object.assign({ facingMode: C.facing, frameRate: { ideal: 30 } }, req), audio: camAudio }); }
     catch (err) { if (my !== C.seq) return null; throw err; }
@@ -1224,7 +1224,7 @@ async function camGet(req, my) {
     camSay('摄像头开了但没画面，正在重开一次…');
   }
   stopStream();
-  throw new Error('开了两次都没有画面。请回到前台点「重开预览」，或退出后用系统相机');
+  throw new Error('尝试两次仍未收到画面');
 }
 // 不关摄像头，只让它换一种尺寸（试方形、4:3 用）。换不了返回 null
 async function camResize(req, my) {
@@ -1299,7 +1299,7 @@ async function openCam() {
   await waitMeta(v);
   if (my !== C.seq) return;
   const vw = v.videoWidth || 0, vh = v.videoHeight || 0;
-  if (!vw || !vh || v.paused) { stopStream(); throw Error('没有实时画面，请点「重开预览」'); }
+  if (!vw || !vh || v.paused) { stopStream(); throw Error('没有实时画面'); }
   const off = Math.abs(vw / vh - aspect) / aspect;   // 相机给的比例和要的差多少
   let w = vw, h = vh, how = '';
   C.out = C.stream;
@@ -1529,6 +1529,12 @@ function closeReview() {
   if (C.url) URL.revokeObjectURL(C.url);
   C.url = ''; C.blob = null; C.review = null; C.busy = '';
 }
+function reviewWarning(v, seconds, played) {
+  if (v.error) return '网页无法回看。请先导出文件，核实能否播放。';
+  if (v.duration > 0 && v.duration + 2 < seconds) return '文件比计时短了两秒以上，录像可能不完整。请导出后检查片尾。';
+  if (played && v.audioTracks?.length === 0) return '回看未检测到音轨。请导出后检查声音。';
+  return '';
+}
 function camReview(m, blob) {
   const { id, mk } = m, type = blob.type.split(';')[0];
   const name = `${id}_${mk}.${/mp4/.test(type) ? 'mp4' : 'webm'}`;
@@ -1539,10 +1545,21 @@ function camReview(m, blob) {
     <div class="row" style="border:0;color:#fff"><b>${esc(m.label || id)}</b>
     <span class="muted small">${m.w}×${m.h} · ${m.fps ? m.fps + ' 帧 · ' : ''}${(blob.size / 1e6).toFixed(1)} MB · ${fmtSec(m.t1 - m.t0)}</span></div>
     <video src="${C.url}" controls playsinline webkit-playsinline disablepictureinpicture></video>
+    <div class="small" id="review-warning" role="status" style="color:#ffca80" hidden></div>
     <div class="small" id="review-note">${unsaved.has(mk) ? '仅暂存在本页，请立即导出。' : m.interrupted ? '录制曾中断，可能只有部分画面。' : ''}请先导出，再到相册或文件核实画面和声音。</div>
     <div class="btns"><button class="btn gold" id="rsave">存到相册或文件</button><button class="btn" id="rsend">传到电脑</button></div>
     <div class="btns"><button class="btn" id="rkeep">已保存，完成</button><button class="btn" id="rredo">保留，再录一遍</button></div>
     <div class="btns"><button class="btn" id="rlater">稍后处理</button><button class="btn" id="rdrop">作废这一遍</button></div>`;
+  const player = $('video', box), warning = $('#review-warning', box);
+  // WebKit 刚读到画面尺寸时，音轨列表可能还没准备好。
+  let played = false;
+  const check = () => {
+    warning.textContent = reviewWarning(player, m.t1 - m.t0, played);
+    warning.hidden = !warning.textContent;
+  };
+  player.onloadedmetadata = player.ondurationchange = player.onerror = check;
+  player.onplaying = () => { played = true; check(); };
+  player.audioTracks?.addEventListener('addtrack', check);
   document.body.appendChild(box);
   $('#rsave', box).onclick = async () => {
     const file = new File([blob], name, { type });

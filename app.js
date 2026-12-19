@@ -110,7 +110,7 @@ async function seal(obj, K) {
 
 // ---------- 全局状态 ----------
 const A = { K: null, keyRec: null, env: null, data: null, via: '', fetchedAt: 0, offline: false, events: [], pushing: false, pushErr: '', needPw: false, saltChanged: false };
-const M = { topics: [], byId: {}, days: {}, subs: [], scripts: {}, files: {}, state: { topics: {} }, cfg: {} };
+const M = { topics: [], byId: {}, days: {}, scripts: {}, files: {}, state: { topics: {} }, cfg: {} };
 
 // ---------- 取数据 ----------
 async function fetchEnv() {
@@ -178,7 +178,7 @@ async function refresh(quiet) {
   } else renderTop();
 }
 
-const APP_V = '12-19d';   // 和 sw.js 的 V 一起改，页面上显示，方便看手机是不是新版
+const APP_V = '12-19e';   // 和 sw.js 的 V 一起改，页面上显示，方便看手机是不是新版
 async function boot() {
   if ('serviceWorker' in navigator) {
     // 新版装好接手时自动刷新一次（在边看边录页、正在滚稿就不刷，下次打开再换）
@@ -234,7 +234,7 @@ function build() {
     if (e.ev === 'edit') M.state.topics[e.id] = { ...M.state.topics[e.id], [e.key]: e.value };
   }
   M.topics = (d.topics || []).map(t => ({ ...t }));
-  M.byId = {}; M.subs = []; M.days = {};
+  M.byId = {}; M.days = {};
   M.topics.forEach(t => {
     M.byId[t.id] = t;
     const o = (M.state.topics || {})[t.id];
@@ -243,18 +243,8 @@ function build() {
     if (m && m.title && m.title !== t.title) { t.planTitle = t.title; t.title = m.title; }
     if (m && m.cover && m.cover !== t.cover) { t.planCover = t.cover; t.cover = m.cover; }
   });
-  const mk = date => (M.days[date] = M.days[date] || { date, node: null, sub: null, mains: [] });
-  const baseMain = {};
-  (d.days || []).forEach(x => { const y = mk(x.date); y.node = x.node; if (x.main) baseMain[x.date] = x.main; });
-  (d.days || []).forEach(x => {
-    if (!x.sub) return;
-    const id = 'F' + x.date.slice(5).replace('-', '');
-    const ref = M.byId[baseMain[x.subRef]];
-    const title = ref && ref.planCover ? x.sub.replace(ref.planCover, ref.cover) : x.sub;
-    const sub = { id, kind: 'sub', date: x.date, eff: x.date, title, refId: baseMain[x.subRef] || null,
-      cover: '跟读版_' + title.replace(/^跟读版｜/, '').replace(/（.*$/, '').trim(), platforms: x.platforms, cat: '跟读版副条' };
-    M.subs.push(sub); M.days[x.date].sub = sub; M.byId[id] = sub;
-  });
+  const mk = date => (M.days[date] = M.days[date] || { date, node: null, mains: [] });
+  (d.days || []).forEach(x => { mk(x.date).node = x.node; });
   M.topics.forEach(t => { if (t.eff) mk(t.eff).mains.push(t); });
 }
 const ov = id => (M.state.topics || {})[id] || {};
@@ -269,11 +259,9 @@ function pubFor(t, p) {
 }
 const isPub = t => { const ps = platsOf(t); return ps.length > 0 && ps.every(x => pubFor(t, x).date); };
 function hasScript(t) {
-  if (t.kind === 'sub') { const r = M.byId[t.refId]; return !!(r && (((M.scripts[r.id] || {}).key_lines || []).length || (r.english || []).length)); }
   return !!M.scripts[t.id];
 }
-const coverOf = t => (t.cover || t.title || t.id).replace(/^跟读版_/, '跟读·');
-const allItems = () => M.topics.concat(M.subs);
+const coverOf = t => t.cover || t.title || t.id;
 
 // ---------- 开录记录 ----------
 function marksAll() {
@@ -459,21 +447,8 @@ function scriptBlocks(body) {
   return out;
 }
 function promptBlocks(t) {
-  if (t.kind === 'sub') {
-    const ref = M.byId[t.refId]; const sc = ref && M.scripts[ref.id];
-    const lines = ((sc && sc.key_lines && sc.key_lines.length) ? sc.key_lines : (ref && ref.english)) || [];
-    const blocks = sc ? scriptBlocks(sc.body) : [];
-    const strip = s => s.replace(/\*\*/g, '').trim();
-    const out = [{ type: 'zh', text: `跟读版｜${t.cover.replace(/^跟读版_/, '')}` }, { type: 'zh', text: '这几句，跟我读两遍。' }];
-    lines.forEach(en => {
-      const k = blocks.findIndex(b => b.type === 'en' && strip(b.text) === strip(en));
-      const tr = k >= 0 && blocks[k + 1] && blocks[k + 1].type === 'tr' ? blocks[k + 1].text : '';
-      out.push({ type: 'en', text: en }); if (tr) out.push({ type: 'tr', text: tr }); out.push({ type: 'en', text: en });
-    });
-    return out;
-  }
-  const sc = M.scripts[t.id];
-  if (sc) return scriptBlocks(readingScript(t.id).body);
+  const sc = readingScript(t.id);
+  if (sc) return scriptBlocks(sc.body);
   return [{ type: 'zh', text: '〔这条的文案还没写好，先按选题信息讲〕' }, { type: 'zh', text: t.scene || '' },
     ...(t.wrong ? [{ type: 'en', text: t.wrong }, { type: 'tr', text: '（常见错句）' }] : []),
     ...(t.english || []).map(e => ({ type: 'en', text: e }))].filter(b => b.text);
@@ -809,7 +784,7 @@ function whoOfLine(s) {
   return who || '其他';
 }
 function whoList(t) {
-  const sc = t && (t.kind === 'sub' ? M.scripts[t.refId] : M.scripts[t.id]);   // 跟读副条用的是主条的英文句，标主条的
+  const sc = t && M.scripts[t.id];
   if (!sc) return [];
   const meta = sc.meta || {}, h = meta.history;
   const list = Array.isArray(h) ? h.map(String).filter(Boolean) : h ? [String(h)] : [];
@@ -862,13 +837,13 @@ document.addEventListener('click', e => {
 function pageToday(el) {
   const d = today();
   const day = M.days[d];
-  const todays = day ? [...day.mains, ...(day.sub ? [day.sub] : [])] : [];
+  const todays = day ? day.mains : [];
   const notDone = t => !isRec(t) && !phoneRec(t);
   const next = [];
-  for (let i = 1; i <= 7; i++) { const x = M.days[addDays(d, i)]; if (x) { x.mains.forEach(t => next.push(t)); if (x.sub) next.push(x.sub); } }
-  const overdue = allItems().filter(t => t.eff && t.eff < d && hasScript(t) && notDone(t)).sort((a, b) => (a.eff < b.eff ? 1 : -1));
+  for (let i = 1; i <= 7; i++) { const x = M.days[addDays(d, i)]; if (x) { x.mains.forEach(t => next.push(t)); } }
+  const overdue = M.topics.filter(t => t.eff && t.eff < d && hasScript(t) && notDone(t)).sort((a, b) => (a.eff < b.eff ? 1 : -1));
   const waiting = marksAll().filter(m => m.t1 && !m.void && !m.n && M.byId[m.id] && !isRec(M.byId[m.id]));
-  const main = todays.find(t => t.kind !== 'sub') || todays[0];
+  const main = todays[0];
   el.innerHTML = topBar(`今天 ${md2(d)} 周${wd(d)}`, dataLine()) + `<div class="wrap">
     ${recoverCard()}
     <a class="card sync-link" href="#log">${A.data.gh?.token ? '双向同步' : '同一 Wi-Fi 扫码同步'} · <span data-sync-status>${syncLine()}</span> ›</a>
@@ -900,7 +875,7 @@ function pageAll(el) {
     <div class="card" id="all-list"></div></div>`;
   const draw = () => {
     const qq = LS.get('allQ', '').trim().toLowerCase(); const ff = LS.get('allF', 'todo');
-    let xs = allItems().filter(t => {
+    let xs = M.topics.filter(t => {
       if (ff === 'todo' && (isRec(t) || phoneRec(t))) return false;
       if (ff === 'phone' && !(phoneRec(t) && !isRec(t))) return false;
       if (ff === 'done' && !isRec(t)) return false;
@@ -939,7 +914,7 @@ function editProgress(id) {
   if (o.bestTake && !takes.has(o.bestTake)) takes.set(o.bestTake, '之前选择的遍次（请核对）');
   const sh = $('#sheet');
   sh.innerHTML = `<div class="box sync-form"><h3>${esc(id)} · 拍摄安排</h3>
-    ${t.kind !== 'sub' ? `<label>排期（清空改回备用）<input id="sync-date" type="date" value="${esc(t.eff)}"></label>` : ''}
+    <label>排期（清空改回备用）<input id="sync-date" type="date" value="${esc(t.eff)}"></label>
     <label>备注或改稿建议<textarea id="sync-note" rows="4" maxlength="8000">${esc(o.note || '')}</textarea></label>
     <label>最佳遍次<select id="sync-best"><option value="">暂不指定</option>${[...takes].map(([mk, label]) =>
       `<option value="${esc(mk)}" ${mk === o.bestTake ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></label>
@@ -994,11 +969,9 @@ async function resolveMobile(d) {
 function pageTopic(el) {
   const t = M.byId[route.arg];
   if (!t) { el.innerHTML = topBar('找不到这条', '', '#today') + '<div class="wrap"><div class="card"><div class="empty">电脑上可能删了或改了编号。</div></div></div>'; return; }
-  const sc = t.kind === 'sub' ? null : readingScript(t.id);
-  const ref = t.kind === 'sub' ? M.byId[t.refId] : null;
-  const refSc = ref && M.scripts[ref.id];
+  const sc = readingScript(t.id);
   const meta = (sc && sc.meta) || {};
-  const keys = (sc && sc.key_lines && sc.key_lines.length ? sc.key_lines : (t.kind === 'sub' ? ((refSc && refSc.key_lines) || (ref && ref.english) || []) : t.english)) || [];
+  const keys = (sc && sc.key_lines && sc.key_lines.length ? sc.key_lines : t.english) || [];
   const wrong = meta.wrong_line || (t.wrong && /[A-Za-z]{3,}/.test(t.wrong) ? t.wrong : '');
   const blocks = promptBlocks(t);
   const secs = meta.est_seconds ? +meta.est_seconds : estSeconds(blocks, P.cpm);
@@ -1021,7 +994,7 @@ function pageTopic(el) {
       ${wrong ? `<div class="en"><span class="wrong">${esc(wrong.replace(/\*\*/g, ''))}</span> <span class="small" style="color:#ff9c9c">✗ 常见错句</span></div>` : ''}
       ${keys.map(k => `<div class="en">${inline(k)}</div>`).join('')}
       ${meta.tips ? `<div class="small" style="opacity:.8;margin-top:6px">小 tips：${inline(meta.tips)}</div>` : ''}</div>` : ''}
-    <div class="card script"><h2>${t.kind === 'sub' ? '跟读稿' : '正文'} <span class="n">${sc ? (sc.chars || '') + ' 字' : ''}</span></h2>
+    <div class="card script"><h2>正文 <span class="n">${sc ? (sc.chars || '') + ' 字' : ''}</span></h2>
       ${blocks.map(b => `<p class="${b.type}">${inline(b.text)}</p>`).join('')}</div>
     ${sc && sc.alt ? `<div class="card md"><h2>备选说法</h2>${md(sc.alt)}</div>` : ''}
     ${sc && sc.visual ? `<details class="card md"><summary>画面提示（剪辑用）</summary>${md(sc.visual)}</details>` : ''}
@@ -1348,7 +1321,7 @@ function pageCam(el) {
     </div></div>`;
   if (mime === null || !navigator.mediaDevices) { $('#caminfo').textContent = '这个浏览器不能在网页里录像，请用「开录·用相机」'; return; }
   const intro = document.createElement('div'); intro.className = 'cam-intro';
-  const sc = M.scripts[t.refId || t.id];
+  const sc = M.scripts[t.id];
   intro.textContent = (sc?.mtime ? new Date(sc.mtime * 1000).toLocaleString() + ' · ' : '') + (promptBlocks(t)[0]?.text || '').slice(0, 38);
   $('.cam').appendChild(intro);
   const pr = PR.p = new Prompter($('#prompter'), { fontKey: 'camFont', strip: () => true });
@@ -1595,14 +1568,14 @@ function pageLog(el) {
 }
 function pickTopic(title, cb) {
   const d = today();
-  const near = allItems().filter(t => t.eff && t.eff >= addDays(d, -21) && t.eff <= addDays(d, 14)).sort((a, b) => (a.eff < b.eff ? -1 : 1));
+  const near = M.topics.filter(t => t.eff && t.eff >= addDays(d, -21) && t.eff <= addDays(d, 14)).sort((a, b) => (a.eff < b.eff ? -1 : 1));
   const sh = $('#sheet');
   sh.innerHTML = `<div class="box"><h3>${esc(title)}</h3><input class="search" id="pk-q" placeholder="搜编号或封面字">
     <div class="pick" id="pk-list"></div><div class="btns"><button class="btn" data-act="sheetclose">取消</button></div></div>`;
   sh.classList.remove('hidden');
   const draw = () => {
     const q = $('#pk-q').value.trim().toLowerCase();
-    const xs = (q ? allItems().filter(t => [t.id, t.cover, t.title].join(' ').toLowerCase().includes(q)) : near).slice(0, 60);
+    const xs = (q ? M.topics.filter(t => [t.id, t.cover, t.title].join(' ').toLowerCase().includes(q)) : near).slice(0, 60);
     $('#pk-list').innerHTML = xs.map(t => `<div class="row" data-pick="${esc(t.id)}"><div class="d">${t.eff ? `<b>${md2(t.eff)}</b>` : '<b>备用</b>'}</div><div class="m"><div class="c">${esc(coverOf(t))}${whoTags(t)}</div><div class="t">${esc(t.id)} · ${esc(t.title || '')}</div></div></div>`).join('');
   };
   $('#pk-q').addEventListener('input', draw);

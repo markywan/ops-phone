@@ -178,7 +178,7 @@ async function refresh(quiet) {
   } else renderTop();
 }
 
-const APP_V = '12-19e';   // 和 sw.js 的 V 一起改，页面上显示，方便看手机是不是新版
+const APP_V = '12-20a';   // 和 sw.js 的 V 一起改，页面上显示，方便看手机是不是新版
 async function boot() {
   if ('serviceWorker' in navigator) {
     // 新版装好接手时自动刷新一次（在边看边录页、正在滚稿就不刷，下次打开再换）
@@ -204,12 +204,16 @@ async function boot() {
   render();
   refresh(true);
   setInterval(() => { if (document.visibilityState === 'visible') refresh(true); }, 5 * 60 * 1000);
-  setInterval(() => pushEvents(), 60 * 1000);
+  const checkDay = () => {
+    if (!document.hidden && A.data && !A.needPw && M.asOf !== today() && !pinned()) render();
+  };
+  setInterval(() => { checkDay(); pushEvents(); }, 60 * 1000);
   window.addEventListener('online', () => refresh(true));
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
+    checkDay();
     if (route.name === 'p' || route.name === 'cam') wake(true);
-    if (A.pend && route.name !== 'pip') showPend();
+    if (route.name === 'cam') resumePreview();
     if (Date.now() - A.fetchedAt > 60 * 1000) refresh(true);
     pushEvents();
   });
@@ -243,6 +247,12 @@ function build() {
     if (m && m.title && m.title !== t.title) { t.planTitle = t.title; t.title = m.title; }
     if (m && m.cover && m.cover !== t.cover) { t.planCover = t.cover; t.cover = m.cover; }
   });
+  M.asOf = today();
+  for (const t of M.topics) {
+    t.planned = t.eff;
+    const scheduled = M.state.topics[t.id]?.scheduled;
+    if (t.eff && t.eff < M.asOf && !isPub(t) && !Object.values(scheduled || {}).some(Boolean)) t.eff = M.asOf;
+  }
   const mk = date => (M.days[date] = M.days[date] || { date, node: null, mains: [] });
   (d.days || []).forEach(x => { mk(x.date).node = x.node; });
   M.topics.forEach(t => { if (t.eff) mk(t.eff).mains.push(t); });
@@ -703,18 +713,13 @@ window.addEventListener('hashchange', () => render());
 function leaving(prev) {
   if (prev.name === 'p' || prev.name === 'cam') { wake(false); if (PR.p) { PR.p.destroy(); PR.p = null; } }
   if (prev.name === 'cam') camClose();
-  if (prev.name === 'pip') {   // 小窗还开着就把视频挪到页面外面留着，不然换页小窗就没了
-    PIP.seq++;
-    const v = PIP.v;
-    if (v && (document.pictureInPictureElement === v || v.webkitPresentationMode === 'picture-in-picture')) {
-      let h = $('#piphold'); if (!h) { h = document.createElement('div'); h.id = 'piphold'; document.body.appendChild(h); }
-      h.appendChild(v);
-    }
-  }
+  if (prev.name === 'pip') clearPip();
 }
 function render() {
+  if (A.data && M.asOf !== today()) build();
   const prev = route; route = parseRoute();
   if (prev.name !== route.name || prev.arg !== route.arg) {
+    clearTimeout(shortcutTimer);
     leaving(prev);
     if (A.next && !A.needPw && !A.editing) {
       A.data = A.next.data; A.env = A.next.env; A.next = null;
@@ -734,7 +739,7 @@ function render() {
   (pages[route.name] || pageToday)(app);
   if (!full) window.scrollTo(0, route.name === prev.name && route.arg === prev.arg ? window.scrollY : 0);
   updatePendBadge();
-  if (A.pend && !full && route.name !== 'pip') showPend();   // 小窗提词页自己有「录完了」
+  pendBadge();
 }
 function topBar(title, sub, back) {
   return `<div class="top">${back ? `<a class="back" href="${back}">‹</a>` : ''}<div style="flex:1;min-width:0"><h1>${esc(title)}</h1>${sub ? `<div class="sub" id="top-sub">${sub}</div>` : ''}</div></div>`;
@@ -833,35 +838,27 @@ document.addEventListener('click', e => {
   if (a && a.dataset.list) LS.set('lastList', a.dataset.list);
 });
 
-// ---------- 今天 ----------
+// ---------- 看稿 ----------
 function pageToday(el) {
-  const d = today();
-  const day = M.days[d];
-  const todays = day ? day.mains : [];
-  const notDone = t => !isRec(t) && !phoneRec(t);
-  const next = [];
-  for (let i = 1; i <= 7; i++) { const x = M.days[addDays(d, i)]; if (x) { x.mains.forEach(t => next.push(t)); } }
-  const overdue = M.topics.filter(t => t.eff && t.eff < d && hasScript(t) && notDone(t)).sort((a, b) => (a.eff < b.eff ? 1 : -1));
+  const scripts = M.topics.filter(t => hasScript(t) && !isPub(t) && !isRec(t) && !phoneRec(t))
+    .sort((a, b) => (a.planned || '9999').localeCompare(b.planned || '9999'));
   const waiting = marksAll().filter(m => m.t1 && !m.void && !m.n && M.byId[m.id] && !isRec(M.byId[m.id]));
-  const main = todays[0];
-  el.innerHTML = topBar(`今天 ${md2(d)} 周${wd(d)}`, dataLine()) + `<div class="wrap">
+  const main = scripts[0];
+  el.innerHTML = topBar('看稿', dataLine()) + `<div class="wrap">
     ${recoverCard()}
     <a class="card sync-link" href="#log">${A.data.gh?.token ? '双向同步' : '同一 Wi-Fi 扫码同步'} · <span data-sync-status>${syncLine()}</span> ›</a>
     ${main ? `<div class="today-big">
-      <div class="k">今天排的</div>
+      <div class="k">选稿录制</div>
       <a href="#t/${esc(main.id)}" data-list="today" class="row-link"><div class="c">${esc(coverOf(main))}</div><div class="t">${esc(main.title || '')}</div></a>
       <div class="chips" style="margin-top:6px"><span class="chip">${esc(main.id)}</span>${chips(main)}</div>
-      <div class="btns"><a class="btn gold" href="#pip/${esc(main.id)}">⧉ 小窗提词</a><a class="btn ghost" href="#cam/${esc(main.id)}">◎ 边看边录</a><a class="btn ghost" href="#p/${esc(main.id)}">▶ 提词</a><button class="btn ghost" data-act="rec" data-id="${esc(main.id)}">● 开录</button><a class="btn ghost" href="#t/${esc(main.id)}">文案</a></div>
-    </div>` : `<div class="card"><div class="empty">今天没排口播。${day && day.node ? esc(day.node) : ''}</div></div>`}
-    ${todays.filter(t => t !== main).length ? `<div class="card"><h2>今天还有</h2>${todays.filter(t => t !== main).map(t => row(t, 'today')).join('')}</div>` : ''}
-    ${day && day.node && main ? `<div class="note">📌 ${esc(day.node)}</div>` : ''}
+      <div class="btns"><a class="btn gold" href="#cam/${esc(main.id)}">◎ 边看边录</a><a class="btn ghost" href="#pip/${esc(main.id)}">⧉ 小窗提词</a><a class="btn ghost" href="#p/${esc(main.id)}">▶ 提词</a><button class="btn ghost" data-act="rec" data-id="${esc(main.id)}">● 系统相机</button><a class="btn ghost" href="#t/${esc(main.id)}">文案</a></div>
+    </div>` : ''}
     ${waiting.length ? `<div class="card"><h2>手机上录了、还没进电脑 <span class="n">${waiting.length} 次</span></h2>
       ${waiting.slice(0, 8).map(m => `<div class="row"><div class="d"><b>${md2(dayOf(m.t0))}</b>${hm(m.t0)}</div><div class="m"><div class="c">${esc(m.label || m.id)}</div><div class="t">${esc(m.dev || '')} · ${m.how === 'web' ? '网页里录的' : '相机录的'} · ${m.mac ? '记录已进电脑' : m.up ? '等电脑确认' : '记录仅在本机'}</div></div></div>`).join('')}
       <div class="small muted" style="padding:6px 2px 2px">视频单独传。相册原片可插线，文件里的录像请用工作台同一 Wi-Fi 传片。</div></div>` : ''}
-    <div class="two">
-    <div class="card"><h2>接下来 7 天 <span class="n">${next.length} 条</span></h2>${next.map(t => row(t, 'today')).join('') || '<div class="empty">没有了。</div>'}</div>
-    <div class="card"><h2>之前排的、还没录 <span class="n">${overdue.length} 条</span></h2>${overdue.slice(0, 12).map(t => row(t, 'today')).join('') || '<div class="empty">都录了。</div>'}
-      ${overdue.length > 12 ? `<a class="btn sm block" href="#all" style="margin:6px 0 4px">看全部 ${overdue.length} 条</a>` : ''}</div>
+    <div class="card"><h2>其他文案</h2>
+      ${scripts.slice(1, 9).map(t => row(t, 'today')).join('')}
+      <a class="btn sm block" href="#all">去全部题目选稿</a>
     </div>
   </div>`;
 }
@@ -983,11 +980,12 @@ function pageTopic(el) {
       <div class="chips" style="margin-top:8px">${[t.cat, t.sub, t.level, t.material].filter(Boolean).map(x => `<span class="chip">${esc(x)}</span>`).join('')}<span class="chip">约 ${fmtSec(secs)}</span>${chips(t, true)}</div></div>
     ${scriptChoices(t, sc)}
     <div class="acts">
-      <a class="btn gold" href="#pip/${esc(t.id)}"><span>⧉</span>小窗提词·相机录</a>
-      <a class="btn" href="#cam/${esc(t.id)}"><span>◎</span>边看边录</a>
+      <a class="btn gold" href="#cam/${esc(t.id)}"><span>◎</span>边看边录</a>
+      <a class="btn" href="#pip/${esc(t.id)}"><span>⧉</span>小窗提词</a>
       <a class="btn pri" href="#p/${esc(t.id)}"><span>▶</span>提词</a>
-      <button class="btn red" data-act="rec" data-id="${esc(t.id)}"><span>●</span>开录·用相机</button>
+      <button class="btn red" data-act="rec" data-id="${esc(t.id)}"><span>●</span>系统相机</button>
     </div>
+    <p class="small muted">想看实时画面，选「边看边录」。用系统相机时在相机 App 里取景，网页只记时间。小窗只显示提词。</p>
     ${syncTopic(t, sc)}
     ${meta.notes ? `<div class="note">📌 录前提醒：${inline(meta.notes)}</div>` : ''}
     ${keys.length || wrong ? `<div class="keys"><div class="k">这条要教的英文</div>
@@ -1015,14 +1013,31 @@ function markRow(m) {
 // ---------- 开录（用系统相机） ----------
 A.pend = LS.get('pend', null);
 if (A.pend && nowSec() - A.pend.t0 > 6 * 3600) { A.pend = null; LS.del('pend'); }
-let pendTimer = null;
+let pendTimer = null, shortcutTimer = null;
+function pendBadge() {
+  $('#pend-resume')?.remove();
+  const top = $('.top');
+  if (!A.pend || !top || route.name === 'pip') return;
+  const b = document.createElement('button');
+  b.id = 'pend-resume'; b.className = 'btn sm'; b.dataset.act = 'pendresume';
+  b.textContent = A.pend.id + ' · 录制计时';
+  top.appendChild(b);
+}
+function cameraShortcut(delay) {
+  clearTimeout(shortcutTimer);
+  const sc = LS.get('shortcut', '');
+  if (sc) shortcutTimer = setTimeout(() => {
+    if (A.pend && !document.hidden) location.href = 'shortcuts://run-shortcut?name=' + encodeURIComponent(sc);
+  }, delay);
+}
 async function recWithCamera(t) {
   if (A.pend) return showPend();
-  const m = await startMark(t, 'cam');
+  if (A.starting) return;
+  A.starting = true;
+  const m = await startMark(t, 'cam').finally(() => { A.starting = false; });
   A.pend = m; LS.set('pend', m);
-  showPend();
-  const sc = LS.get('shortcut', '');
-  if (sc) setTimeout(() => { location.href = 'shortcuts://run-shortcut?name=' + encodeURIComponent(sc); }, 300);
+  pendBadge(); showPend();
+  cameraShortcut(300);
 }
 function showPend() {
   const p = A.pend; if (!p) return;
@@ -1030,8 +1045,9 @@ function showPend() {
   const sc = LS.get('shortcut', '');
   const sh = $('#sheet');
   sh.innerHTML = `<div class="box">
+    <button class="btn sm" style="float:right" data-act="pendhide">收起</button>
     <h3><span class="recdot"></span>${esc(t ? coverOf(t) : p.id)} <span class="muted small">${esc(p.id)}</span></h3>
-    <div class="small muted">${hm(p.t0)} 记下开录 · 已经</div>
+    <div class="small muted">${hm(p.t0)} 开始计时 · 在相机 App 里取景和录像</div>
     <div class="big-time" id="pend-t">${fmtSec(nowSec() - p.t0)}</div>
     <ol class="steps">
       <li>${isIPad() ? '这台平板当提词器：点「去提词」开始滚屏；用手机的相机录。' : '按手机侧面的<b>相机控制键</b>（或锁屏右下角的相机）打开相机，切到「视频」录。'}</li>
@@ -1047,7 +1063,7 @@ function showPend() {
   clearInterval(pendTimer);
   pendTimer = setInterval(() => { const x = $('#pend-t'); if (!x || !A.pend) return clearInterval(pendTimer); x.textContent = fmtSec(nowSec() - A.pend.t0); }, 1000);
 }
-function closeSheet() { $('#sheet').classList.add('hidden'); $('#sheet').innerHTML = ''; clearInterval(pendTimer); }
+function closeSheet() { clearTimeout(shortcutTimer); $('#sheet').classList.add('hidden'); $('#sheet').innerHTML = ''; clearInterval(pendTimer); }
 async function pendFinish(kind) {
   const p = A.pend; if (!p) return closeSheet();
   if (kind === 'void') await voidMark(p.mk); else await endMark(p.mk);
@@ -1085,6 +1101,7 @@ function pagePrompt(el) {
   $('#ptop').addEventListener('click', () => { pr.pause(); pr.seek(0); });
   const rec = $('#prec');
   if (rec) rec.addEventListener('click', async () => {
+    if (A.pend) return showPend();
     primeGate(pr);
     const m = await startMark(t, 'cam'); A.pend = m; LS.set('pend', m);
     rec.outerHTML = `<button class="btn red" id="pdone" style="flex:1.3">■ 录完了</button>`;
@@ -1138,8 +1155,8 @@ function pipeStart(v, aspect, dz, cap) {
   cv.width = Math.round(b0.cw * k / 2) * 2; cv.height = Math.round(b0.ch * k / 2) * 2;
   cv.className = 'live' + (v.classList.contains('mirror') ? ' mirror' : '');
   const ctx = cv.getContext('2d');
-  const draw = () => { const b = box(); if (b) try { ctx.drawImage(v, b.sx, b.sy, b.cw, b.ch, 0, 0, cv.width, cv.height); } catch (e) { } };
-  draw();
+  const draw = () => { const b = box(); if (b) try { ctx.drawImage(v, b.sx, b.sy, b.cw, b.ch, 0, 0, cv.width, cv.height); return true; } catch (e) { } };
+  if (!draw()) return null;
   // 摄像头每来一帧画一次（同时数帧，录完报帧率）；有的手机原画面藏起来就不报新帧，那就跟着屏幕刷新画
   let last = 0;
   if (v.requestVideoFrameCallback) { const f = () => { last = performance.now(); C.frames++; draw(); CP.vfc = v.requestVideoFrameCallback(f); }; CP.vfc = v.requestVideoFrameCallback(f); }
@@ -1179,7 +1196,8 @@ function camFrames(v, ms) {
   return new Promise(res => {
     let done = false;
     const fin = ok => { if (!done) { done = true; clearTimeout(t); res(ok); } };
-    const t = setTimeout(() => fin(!!v.videoWidth && v.readyState >= 2), ms);
+    const start = v.currentTime;
+    const t = setTimeout(() => fin(!!v.videoWidth && v.readyState >= 2 && v.currentTime > start), ms);
     if (v.requestVideoFrameCallback) { v.requestVideoFrameCallback(() => fin(true)); return; }
     const chk = () => { if (done) return; if (v.videoWidth && v.readyState >= 2) fin(true); else setTimeout(chk, 100); };
     chk();
@@ -1191,20 +1209,22 @@ async function camGet(req, my) {
     stopStream();
     const gap = (n ? 1200 : 600) - (Date.now() - C.stoppedAt); if (gap > 0) await sleep(gap);
     if (my !== C.seq || !$('#live')) return null;
-    const slow = setTimeout(() => { if (my === C.seq) camSay('摄像头还没反应…第一次会问能不能用相机和麦克风，点「允许」；一直这样就在 Safari 里把这个网页划掉重开'); }, 6000);
+    const slow = setTimeout(() => { if (my === C.seq) camSay('摄像头还没反应…第一次会问能不能用相机和麦克风，点「允许」；一直这样就在 Safari 里把这个退出后重开预览'); }, 6000);
     let s;
     try { s = await navigator.mediaDevices.getUserMedia({ video: Object.assign({ facingMode: C.facing, frameRate: { ideal: 30 } }, req), audio: camAudio }); }
     catch (err) { if (my !== C.seq) return null; throw err; }
     finally { clearTimeout(slow); }
     const v = $('#live');
     if (my !== C.seq || !v) { s.getTracks().forEach(x => x.stop()); return null; }
-    C.stream = s; v.srcObject = s; v.play().catch(() => { });
-    if (await camFrames(v, 4000)) return { w: v.videoWidth, h: v.videoHeight };
+    C.stream = s;
+    v.muted = true; v.playsInline = true; v.srcObject = s; v.play().catch(() => { });
+    const ready = await camFrames(v, 4000);
     if (my !== C.seq) return null;
+    if (ready && !v.paused && v.videoWidth && v.videoHeight) return { w: v.videoWidth, h: v.videoHeight };
     camSay('摄像头开了但没画面，正在重开一次…');
   }
   stopStream();
-  throw new Error('开了两次都没有画面。请在 Safari 里把这个网页划掉（或关掉 Safari）再打开');
+  throw new Error('开了两次都没有画面。请回到前台点「重开预览」，或退出后用系统相机');
 }
 // 不关摄像头，只让它换一种尺寸（试方形、4:3 用）。换不了返回 null
 async function camResize(req, my) {
@@ -1222,6 +1242,7 @@ async function camResize(req, my) {
 }
 async function openCam() {
   const my = ++C.seq;
+  C.w = C.h = 0;
   pipeStop();
   const q = LS.get('camQ', '4k');
   const long = q === '720' ? 1280 : q === '1080' ? 1920 : 3840, short = q === '720' ? 720 : q === '1080' ? 1080 : 2160;
@@ -1278,7 +1299,8 @@ async function openCam() {
   await waitMeta(v);
   if (my !== C.seq) return;
   const vw = v.videoWidth || 0, vh = v.videoHeight || 0;
-  const off = vw && vh ? Math.abs(vw / vh - aspect) / aspect : 0;   // 相机给的比例和要的差多少
+  if (!vw || !vh || v.paused) { stopStream(); throw Error('没有实时画面，请点「重开预览」'); }
+  const off = Math.abs(vw / vh - aspect) / aspect;   // 相机给的比例和要的差多少
   let w = vw, h = vh, how = '';
   C.out = C.stream;
   if (off > 0.03 || (zoom > 1 && !lens)) {
@@ -1305,10 +1327,11 @@ function pageCam(el) {
   if (!t) { location.hash = 'today'; return; }
   const mime = pickMime();
   el.innerHTML = `<div class="cam">
-    <video class="live" id="live" playsinline muted autoplay></video>
+    <video class="live" id="live" playsinline webkit-playsinline muted autoplay disablepictureinpicture></video>
+    <a class="cam-exit" aria-label="退出取景" href="#t/${esc(t.id)}">× 退出</a>
     <div class="prompter" id="prompter"><div class="face hidden"></div><div class="readline"></div><div class="fade-top"></div><div class="fade-bot"></div><div class="prompter-inner"></div><div class="pst"></div></div>
     <div class="pr-bar">
-      <div class="r"><a class="x" href="#t/${esc(t.id)}">✕</a><div class="ttl">${readingLabel(t.id) || whoTags(t)}${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="ctime">0:00</span></div>
+      <div class="r"><button class="btn sm" id="cretry">重开预览</button><div class="ttl">${readingLabel(t.id) || whoTags(t)}${esc(t.id)} · ${esc(coverOf(t))}</div><span class="left" id="ctime">0:00</span></div>
       <div class="more ${LS.get('camMore', false) ? '' : 'hidden'}" id="cmore">${promptSettings('cam')}<div class="small" id="camdiag" style="color:#8b919c;line-height:1.5"></div><button class="btn sm" id="camrefit">重新找最宽的画面</button></div>
       <div class="r camopts"><div class="seg" id="cori">${[['v', '竖屏'], ['h', '横屏']].map(([v, l]) => `<button data-v="${v}" class="${LS.get('camOri', 'v') === v ? 'on' : ''}">${l}</button>`).join('')}</div>
         <div class="seg" id="czoom">${[['1', '1×'], ['2', '2×']].map(([v, l]) => `<button data-v="${v}" class="${String(LS.get('camZoom', 1)) === v ? 'on' : ''}">${l}</button>`).join('')}</div></div>
@@ -1319,7 +1342,12 @@ function pageCam(el) {
       </div>
       <div class="info" id="caminfo" style="text-align:center">正在打开摄像头…</div>
     </div></div>`;
-  if (mime === null || !navigator.mediaDevices) { $('#caminfo').textContent = '这个浏览器不能在网页里录像，请用「开录·用相机」'; return; }
+  if (mime === null || !navigator.mediaDevices?.getUserMedia) {
+    $('#caminfo').textContent = '无法在这个页面录像，请用 Safari 打开 HTTPS 看稿页，或退出后选「系统相机」';
+    $$('.cam button').forEach(b => { b.disabled = true; });
+    return;
+  }
+  $('#cretry').onclick = () => { if (C.busy) return toast('请先停止录制'); openCam().catch(camErr); };
   const intro = document.createElement('div'); intro.className = 'cam-intro';
   const sc = M.scripts[t.id];
   intro.textContent = (sc?.mtime ? new Date(sc.mtime * 1000).toLocaleString() + ' · ' : '') + (promptBlocks(t)[0]?.text || '').slice(0, 38);
@@ -1357,7 +1385,7 @@ function pageCam(el) {
       if (seq !== C.seq || route.name !== 'cam') return;
       const live = tr => tr.readyState === 'live' && tr.enabled && !tr.muted;
       if (!C.stream.getAudioTracks().some(live) || !C.stream.getVideoTracks().some(live) ||
-          !C.out.getVideoTracks().some(live) || !$('#live').videoWidth) throw Error('请检查画面和麦克风权限');
+          !C.out.getVideoTracks().some(live) || $('#live').paused || !$('#live').videoWidth) throw Error('请检查画面和麦克风权限');
       const rec = new MediaRecorder(C.out, { mimeType: mime || undefined, videoBitsPerSecond: C.bps, audioBitsPerSecond: 160000 });
       const meta = { id: t.id, label: coverOf(t), mk: newMk(), dev: devName(), t0: nowSec(), type: rec.mimeType || mime, w: C.w, h: C.h };
       const take = { meta, seq, chunks: [], written: Promise.resolve() };
@@ -1395,10 +1423,20 @@ function camCount() {   // 数录像时摄像头每秒来几帧（裁画面时�
   const f = () => { if (!camRecording()) return; C.frames++; v.requestVideoFrameCallback(f); };
   v.requestVideoFrameCallback(f);
 }
+// 从系统相机或锁屏回来，预览可能已经暂停，旧尺寸仍在。
+async function resumePreview() {
+  const v = $('#live'), seq = C.seq;
+  if (!v || C.busy || !C.out) return;
+  v.play().catch(() => {});
+  const ready = await camFrames(v, 1800);
+  if (C.seq !== seq || C.busy || document.hidden) return;
+  if (!ready || v.paused || C.stream.getTracks().some(t => t.muted || t.readyState !== 'live'))
+    openCam().catch(camErr);
+}
 function camErr(err) {
   const x = $('#caminfo');
   const why = err && err.name === 'NotAllowedError' ? '没给摄像头和麦克风权限：Safari 地址栏左边「大小」→ 网站设置 → 相机、麦克风选允许' : '摄像头打不开：' + (err && err.message || err);
-  if (x) x.textContent = why; else toast(why, 'err');
+  if (x) x.textContent = why + '。可以点「重开预览」或左上角退出。';
 }
 // 索引与对应分片同一次事务提交。断电后只能看到已完整提交的前缀。
 const unsaved = new Map();
@@ -1485,6 +1523,8 @@ async function finishTake(take) {
   }
 }
 function closeReview() {
+  const v = C.review?.box.querySelector('video');
+  if (v) { stopPip(v); v.removeAttribute('src'); v.load(); }
   C.review?.box.remove();
   if (C.url) URL.revokeObjectURL(C.url);
   C.url = ''; C.blob = null; C.review = null; C.busy = '';
@@ -1495,11 +1535,12 @@ function camReview(m, blob) {
   const box = document.createElement('div'); box.className = 'review';
   C.busy = 'review'; C.blob = blob; C.url = URL.createObjectURL(blob);
   const review = C.review = { box, saving: false };
-  box.innerHTML = `<div class="row" style="border:0;color:#fff"><b>${esc(m.label || id)}</b>
+  box.innerHTML = `<button class="btn" id="rclose">× 关闭回看，保留草稿</button>
+    <div class="row" style="border:0;color:#fff"><b>${esc(m.label || id)}</b>
     <span class="muted small">${m.w}×${m.h} · ${m.fps ? m.fps + ' 帧 · ' : ''}${(blob.size / 1e6).toFixed(1)} MB · ${fmtSec(m.t1 - m.t0)}</span></div>
-    <video src="${C.url}" controls playsinline></video>
+    <video src="${C.url}" controls playsinline webkit-playsinline disablepictureinpicture></video>
     <div class="small" id="review-note">${unsaved.has(mk) ? '仅暂存在本页，请立即导出。' : m.interrupted ? '录制曾中断，可能只有部分画面。' : ''}请先导出，再到相册或文件核实画面和声音。</div>
-    <div class="btns"><button class="btn gold" id="rsave">存到相册或文件</button></div>
+    <div class="btns"><button class="btn gold" id="rsave">存到相册或文件</button><button class="btn" id="rsend">传到电脑</button></div>
     <div class="btns"><button class="btn" id="rkeep">已保存，完成</button><button class="btn" id="rredo">保留，再录一遍</button></div>
     <div class="btns"><button class="btn" id="rlater">稍后处理</button><button class="btn" id="rdrop">作废这一遍</button></div>`;
   document.body.appendChild(box);
@@ -1511,15 +1552,33 @@ function camReview(m, blob) {
       $('#review-note', box).textContent = '导出操作已返回，核实文件能正常回放后再点完成。';
     } catch (err) { toast(err.name === 'AbortError' ? '已取消，可以再试' : '导出失败，请重试', 'err'); }
   };
+  const keepMark = async () => {
+    const old = marksAll().find(x => x.mk === mk);
+    if (!old) await addEvent({ ev: 'start', mk, id, label: m.label, t: m.t0, dev: m.dev, how: 'web' });
+    if (!old?.t1) await addEvent({ ev: 'end', mk, t: m.t1 });
+    if (A.storageError) throw Error('记录未保存，请先导出原片');
+  };
+  $('#rsend', box).onclick = async () => {
+    if (review.saving) return;
+    const note = $('#review-note', box);
+    if (!A.link || !window.opener || window.opener.closed) {
+      note.textContent = '请先存好原片。点「稍后处理」，同一 Wi-Fi 下扫电脑传片码，点「同步进度」，在「记录」里打开本遍再传。也可扫码选视频。';
+      return;
+    }
+    if (!confirm('确认保留本遍、同步进度并把原片发到刚扫码的电脑 ' + A.link + '？请在可信 Wi-Fi 下操作。传完仍保留手机草稿。')) return;
+    review.saving = true;
+    try {
+      await keepMark();
+      await sendTake(new File([blob], name, { type }), m, note);
+    } catch (err) { note.textContent = err.message + '。请保留原片，重新扫码可以续传。'; }
+    finally { review.saving = false; }
+  };
   const complete = async mode => {
     if (review.saving || !confirm(mode === 'drop' ? '确认作废并清除这一遍的本机草稿？' : '已在相册或文件里找到这一遍，确认能播放？确认后清除网页草稿，保留拍摄记录。')) return;
     review.saving = true;
     try {
-      if (mode !== 'drop') {
-        const old = marksAll().find(x => x.mk === mk);
-        if (!old) await addEvent({ ev: 'start', mk, id, label: m.label, t: m.t0, dev: m.dev, how: 'web' });
-        if (!old?.t1) await addEvent({ ev: 'end', mk, t: m.t1 });
-      } else if (marksAll().some(x => x.mk === mk)) await voidMark(mk);
+      if (mode !== 'drop') await keepMark();
+      else if (marksAll().some(x => x.mk === mk)) await voidMark(mk);
       if (A.storageError) throw Error('操作未保存');
       try { await takeDB(kv => { kv.delete('take:' + mk); kv.delete(chunkRange(mk)); }); }
       catch (err) { if (!unsaved.has(mk)) throw err; }
@@ -1533,7 +1592,10 @@ function camReview(m, blob) {
   $('#rkeep', box).onclick = () => complete('keep');
   $('#rredo', box).onclick = () => complete('again');
   $('#rdrop', box).onclick = () => complete('drop');
-  $('#rlater', box).onclick = () => { if (!review.saving) { closeReview(); location.hash = 'log'; } };
+  $('#rclose', box).onclick = $('#rlater', box).onclick = () => {
+    if (review.saving) return toast('正在处理原片，完成后可关闭');
+    closeReview(); location.hash = 'log';
+  };
 }
 window.addEventListener('beforeunload', e => {
   if (camRecording() || C.busy === 'stopping' || unsaved.size || A.storageError) { e.preventDefault(); e.returnValue = ''; }
@@ -1603,7 +1665,7 @@ function pageSet(el) {
     <div class="card"><h2>这台设备</h2>
       <label class="small">名字（记录里分得清是手机还是平板录的）<input class="search" id="s-dev" value="${esc(devName())}"></label>
       <label class="small">打开相机的快捷指令名（可选）<input class="search" id="s-sc" placeholder="比如：口播开相机" value="${esc(LS.get('shortcut', ''))}"></label>
-      <div class="small muted">填了以后点「开录·用相机」会顺手跑这个快捷指令。快捷指令里只放一个动作「打开相机」，模式选「视频」。不填也行：按手机侧面的相机控制键一样。</div></div>
+      <div class="small muted">填了以后点「系统相机」会顺手跑这个快捷指令。快捷指令里只放一个动作「打开相机」，模式选「视频」。不填也行：按手机侧面的相机控制键一样。</div></div>
     <div class="card"><h2>边看边录</h2>
       <div class="seg" style="margin-top:4px">${[['4k', '4K（设备给多少用多少）'], ['1080', '1080p'], ['720', '720p（省空间）']].map(([k, l]) => `<button data-q="${k}" class="${LS.get('camQ', '4k') === k ? 'on' : ''}">${l}</button>`).join('')}</div>
       <div class="small muted">网页里直接录：提词贴在屏幕最上面、靠近前置摄像头，露几行、宽多宽、说话才滚、听众头像都在录制页「⋯」里调。4K 开不开得出来看设备，录制页最下面会写实际画质。字只在屏幕上，不会录进视频。</div></div>
@@ -1813,15 +1875,40 @@ async function pipMake(blocks, opt, prog, alive) {
   sm.forEach((s, i) => { const nx = sm[i + 1]; s.dur = Math.max(1, Math.round(((nx ? nx.ts : s.ts + 1e6 / fps) - s.ts) * TS / 1e6)); });
   return { blob: pipMp4(sm, avcC, W, H, TS), secs: dur, frames: sm.length };
 }
+// 切到相机 App 时保留小窗，离开这个提词页或结束本遍时明确关掉。
+async function stopPip(v = PIP.v) {
+  clearTimeout(shortcutTimer);
+  if (!v) return;
+  if (v === PIP.v) PIP.attempt = null;
+  v.pause();
+  try {
+    if (document.pictureInPictureElement === v && document.exitPictureInPicture) await document.exitPictureInPicture();
+    else if (v.webkitPresentationMode === 'picture-in-picture') v.webkitSetPresentationMode('inline');
+    if (document.fullscreenElement === v) await document.exitFullscreen();
+    else if (v.webkitDisplayingFullscreen) v.webkitExitFullscreen();
+  } catch {
+    v.removeAttribute('src'); v.load();
+    if (v === PIP.v && PIP.url) v.src = PIP.url;
+  }
+}
+function clearPip() {
+  PIP.seq++;
+  clearTimeout(PIP.timer);
+  const v = PIP.v;
+  stopPip(v);
+  if (v) { v.removeAttribute('src'); v.load(); v.remove(); }
+  if (PIP.url) URL.revokeObjectURL(PIP.url);
+  PIP.v = null; PIP.url = ''; PIP.key = '';
+}
 function pagePip(el) {
   const t = M.byId[route.arg];
   if (!t) { location.hash = 'today'; return; }
   closeSheet();   // 这页自己有「录完了」，别让别的页弹出来的那张挡着
   const seg = (id, cur, opts) => `<div class="seg" id="${id}">${opts.map(([v, l]) => `<button data-v="${v}" class="${String(cur) === v ? 'on' : ''}">${l}</button>`).join('')}</div>`;
   el.innerHTML = topBar(`${t.id} · ${readingLabel(t.id)}小窗提词`, '', '#t/' + encodeURIComponent(t.id)) + `<div class="wrap pip">
-    <div class="small muted" style="margin:2px 2px 10px">用手机自带的相机录（30 帧、4K、人像和电影模式都能用），稿子在画中画小窗里滚，浮在相机上面，不会录进视频。</div>
+    <div class="small muted" style="margin:2px 2px 10px">这里播放的是提词视频。请在系统相机里取景、录像。要在网页里看自己，请选<a class="sync-link" href="#cam/${esc(t.id)}">边看边录 ›</a></div>
     <div class="pipbox" id="pipbox"><div class="pipwait" id="pipwait">正在准备…</div></div>
-    <div class="row2"><button class="btn gold big" id="pipgo" disabled>⧉ 开小窗</button></div>
+    <div class="row2"><button class="btn gold big" id="pipgo" disabled>⧉ 开小窗</button><button class="btn big" id="pipclose">关闭小窗</button></div>
     <div id="pippend"></div>
     <div class="card"><div class="more" id="pipset">
       <div class="r"><label>语速 <input type="range" min="150" max="380" step="5" value="${P.cpm}" id="scpm"><span class="v" id="scpm-v">${P.cpm}</span></label></div>
@@ -1832,16 +1919,33 @@ function pagePip(el) {
       <li>点「开小窗」。小窗浮起来后，上滑回桌面，打开相机，切到「视频」。</li>
       <li>把小窗拖到屏幕最上面、靠近前置镜头；两根手指捏开能放大。</li>
       <li>先按相机的录像键，再点一下小窗、按 ▶，开头有倒数。小窗上能暂停、退 15 秒。</li>
-      <li>录完回到这里点「录完了」，视频照常隔空投送或插线进电脑，按时间归到这条。</li>
+      <li>点小窗上的 × 或回这里点「关闭小窗」，计时保留。点「录完了」结束计时并关闭小窗。</li>
     </ol></div>`;
   const box = $('#pipbox'), go = $('#pipgo'), wait = $('#pipwait');
-  if (!pipCan()) { wait.textContent = '这台设备的浏览器做不了小窗视频（iPhone 要 iOS 17 以上的 Safari）。可以用「提词」页，或「开录·用相机」。'; return; }
+  $('#pipclose').onclick = () => { stopPip(); toast('已请求关闭。若小窗还在，轻点小窗，再点 ×。'); };
+  const pend = () => {
+    const x = $('#pippend'); if (!x) return;
+    const p = A.pend;
+    x.innerHTML = p ? `<div class="card"><div class="small muted">${hm(p.t0)} 记下开录 ${esc(p.id)}${p.id !== t.id ? '（另一篇稿）' : ''}</div>
+      <div class="btns" style="margin-top:8px"><button class="btn" id="pipvoid">这次不算</button><button class="btn red" id="pipdone">■ 录完了</button></div></div>` : '';
+    const fin = async kind => {
+      stopPip();
+      const q = A.pend; if (!q) return pend();
+      $('#pipvoid').disabled = $('#pipdone').disabled = true;
+      if (kind === 'void') await voidMark(q.mk); else await endMark(q.mk);
+      A.pend = null; LS.del('pend'); updatePendBadge(); pend();
+      toast(kind === 'void' ? '这次不算，已作废' : `记下了：${hm(q.t0)}–${hm(nowSec())} 录的归到 ${q.id}`, 'ok');
+    };
+    if (p) { $('#pipvoid').onclick = () => fin('void'); $('#pipdone').onclick = () => fin('done'); }
+  };
+  pend();
+  if (!pipCan()) { wait.textContent = '这台设备的浏览器做不了小窗视频（iPhone 要 iOS 17 以上的 Safari）。可以用「提词」页，或「系统相机」。'; return; }
   const blocks = promptBlocks(t);
   const make = async () => {
     const key = JSON.stringify([t.id, readingScript(t.id)?.rev, P.cpm, P.lines, pipLead(), blocks.map(b => b.text).join('\n').length, A.data && A.data.gen]);
     if (PIP.key === key && PIP.v) return show();
     const my = ++PIP.seq; go.disabled = true;
-    if (PIP.v) { PIP.v.remove(); } box.innerHTML = ''; box.appendChild(wait); wait.textContent = '正在把稿子做成小窗视频… 0%';
+    box.innerHTML = ''; box.appendChild(wait); wait.textContent = '正在把稿子做成小窗视频… 0%';
     try {
       const r = await pipMake(blocks, { cpm: P.cpm, lines: P.lines, lead: pipLead() }, f => { if (my === PIP.seq) wait.textContent = `正在把稿子做成小窗视频… ${Math.round(f * 100)}%`; }, () => my === PIP.seq && route.name === 'pip');
       if (!r || my !== PIP.seq) return;
@@ -1849,7 +1953,7 @@ function pagePip(el) {
       PIP.url = URL.createObjectURL(r.blob); PIP.key = key; PIP.secs = r.secs;
       const v = document.createElement('video');
       v.className = 'pipv'; v.muted = true; v.playsInline = true; v.controls = true; v.preload = 'auto';
-      v.setAttribute('playsinline', ''); v.setAttribute('muted', ''); v.setAttribute('autopictureinpicture', '');
+      v.setAttribute('playsinline', ''); v.setAttribute('muted', '');
       v.src = PIP.url; PIP.v = v;
       show();
     } catch (err) { if (my === PIP.seq) wait.textContent = '小窗视频没做成：' + (err && err.message || err); }
@@ -1862,46 +1966,78 @@ function pagePip(el) {
     box.appendChild(cap);
     go.disabled = false;
   };
-  let tm = 0; const later = () => { clearTimeout(tm); tm = setTimeout(make, 700); };
+  const later = () => { clearPip(); go.disabled = true; PIP.timer = setTimeout(make, 700); };
   const root = $('#pipset');
   $('#scpm', root).addEventListener('input', e => { P.cpm = +e.target.value; LS.set('cpm', P.cpm); $('#scpm-v', root).textContent = P.cpm; later(); });
   $('#slines', root).addEventListener('input', e => { P.lines = +e.target.value; LS.set('pLines', P.lines); $('#slines-v', root).textContent = P.lines; later(); });
   $('#slead', root).addEventListener('click', e => { const b = e.target.closest('button[data-v]'); if (!b) return; LS.set('pipLead', +b.dataset.v); $$('#slead button').forEach(x => x.classList.toggle('on', x === b)); later(); });
   go.addEventListener('click', async () => {
     const v = PIP.v; if (!v) return;
+    const attempt = PIP.attempt = {};
+    if (A.pend && A.pend.id !== t.id) return toast('请先结束上一条的计时', 'err');
+    go.disabled = true;
     try {   // 要在点按钮的这一下里直接开，iPhone 才肯
-      if (document.pictureInPictureElement !== v) {
+      if (document.pictureInPictureElement !== v && v.webkitPresentationMode !== 'picture-in-picture') {
         if (v.requestPictureInPicture) await v.requestPictureInPicture();
         else if (v.webkitSupportsPresentationMode && v.webkitSupportsPresentationMode('picture-in-picture')) v.webkitSetPresentationMode('picture-in-picture');
         else throw new Error('这个浏览器开不了画中画');
       }
-    } catch (err) { return toast('小窗开不了：' + (err && err.message || err), 'err'); }
-    if (!A.pend) { const m = await startMark(t, 'cam'); A.pend = m; LS.set('pend', m); }
-    pend();
-    const sc = LS.get('shortcut', '');
-    if (sc) setTimeout(() => { location.href = 'shortcuts://run-shortcut?name=' + encodeURIComponent(sc); }, 600);
+      if (v !== PIP.v || PIP.attempt !== attempt) return stopPip(v);
+      if (!A.pend) { const m = await startMark(t, 'cam'); A.pend = m; LS.set('pend', m); }
+      if (v !== PIP.v) return pendBadge();
+      pend(); if (PIP.attempt === attempt) cameraShortcut(600);
+    } catch (err) { toast('小窗开不了：' + (err && err.message || err), 'err'); }
+    finally { if (v === PIP.v) go.disabled = false; }
   });
-  const pend = () => {
-    const x = $('#pippend'); if (!x) return;
-    const p = A.pend;
-    x.innerHTML = p ? `<div class="card"><div class="small muted">${hm(p.t0)} 记下开录 ${esc(p.id)}${p.id !== t.id ? '（不是这条）' : ''}，录完点这里：</div>
-      <div class="btns" style="margin-top:8px"><button class="btn" id="pipvoid">这次不算</button><button class="btn red" id="pipdone">■ 录完了</button></div></div>` : '';
-    const fin = async kind => {
-      const q = A.pend; if (!q) return pend();
-      if (kind === 'void') await voidMark(q.mk); else await endMark(q.mk);
-      A.pend = null; LS.del('pend'); updatePendBadge(); pend();
-      toast(kind === 'void' ? '这次不算，已作废' : `记下了：${hm(q.t0)}–${hm(nowSec())} 录的归到 ${q.id}`, 'ok');
-    };
-    if (p) { $('#pipvoid').addEventListener('click', () => fin('void')); $('#pipdone').addEventListener('click', () => fin('done')); }
-  };
-  pend();
   make();
 }
 
-// 看稿页保留密码和本机数据。扫码页只转交密文，原片单独选择。
-async function progressPack() {
+// 看稿页保留密码和本机数据。进度只传密文，原片需要单独确认。
+async function progressPack(transfer) {
   if (A.needPw || !A.K) throw Error('请重新解锁');
-  return seal({ type: 'koubo-progress', events: A.events.filter(e => !e.conflict).slice(0, 3000).map(outgoing) }, A.K);
+  return seal({ type: 'koubo-progress', transfer, events: A.events.filter(e => !e.conflict).slice(0, 3000).map(outgoing) }, A.K);
+}
+// 只有收到本次扫码电脑的加密回执，才向同一个窗口发送录像。
+async function sendTake(file, m, note) {
+  const tab = window.opener, origin = A.link;
+  const ref = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+  const env = await progressPack({ ref, host: new URL(origin).host });
+  note.textContent = '正在同步拍摄记录，请保持两个页面打开…';
+  return new Promise((resolve, reject) => {
+    let sent = false, finished = false, timer;
+    const finish = err => {
+      finished = true;
+      clearTimeout(timer);
+      window.removeEventListener('message', receive);
+      if (err) reject(err); else resolve();
+    };
+    const wait = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => finish(Error('没有收到电脑回执')), 60000);
+    };
+    const receive = async e => {
+      if (e.source !== tab || e.origin !== origin) return;
+      if (!sent && e.data?.type === 'kb-result') {
+        try {
+          const d = await openEnv(e.data.env, A.K);
+          if (finished || d.transfer?.ref !== ref || sent) return;
+          const receipt = d.marks?.[m.mk];
+          if (!receipt?.t1 || receipt.void || receipt.how !== 'web' || receipt.id !== m.id) throw Error();
+          sent = true;
+          tab.postMessage({ type: 'kb-video', file, ref }, origin);
+          note.textContent = '正在传到电脑，请勿锁屏…';
+          wait();
+        } catch { finish(Error('未确认本遍拍摄记录')); }
+      } else if (sent && e.data?.type === 'kb-upload' && e.data.ref === ref) {
+        note.textContent = e.data.msg;
+        if (e.data.done) finish(); else wait();
+      }
+    };
+    window.addEventListener('message', receive);
+    wait();
+    try { tab.postMessage({ type: 'kb-progress', env }, origin); }
+    catch (err) { finish(err); }
+  });
 }
 async function sendLocal(file) {
   try {
@@ -1953,6 +2089,8 @@ const ACT = {
   penddone: () => pendFinish('done'),
   pendvoid: () => pendFinish('void'),
   pendp: () => closeSheet(),
+  pendhide: () => closeSheet(),
+  pendresume: () => showPend(),
   sheetclose: () => closeSheet(),
   push: () => pushEvents().then(() => render()),
   refresh: () => refresh().then(() => toast(A.offline ? '无法确认更新，当前显示本机缓存' : A.next ? '退出当前页后换新版' : '已检查同步包', A.offline ? 'err' : 'ok')),

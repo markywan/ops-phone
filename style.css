@@ -115,7 +115,7 @@ details summary { cursor: pointer; color: var(--navy); font-weight: 600; font-si
 
 /* 底部弹层 */
 .sheet { position: fixed; inset: 0; z-index: 20; background: rgba(8,16,28,.45); display: flex; align-items: flex-end; }
-.sheet .box { background: #fff; width: 100%; max-width: 640px; margin: 0 auto; border-radius: 18px 18px 0 0; padding: 18px 18px calc(18px + var(--safe-b)); box-shadow: 0 -6px 24px rgba(0,0,0,.15); }
+.sheet .box { max-height: 92dvh; overflow-y: auto; background: #fff; width: 100%; max-width: 640px; margin: 0 auto; border-radius: 18px 18px 0 0; padding: 18px 18px calc(18px + var(--safe-b)); box-shadow: 0 -6px 24px rgba(0,0,0,.15); }
 .sheet h3 { margin: 0 0 6px; font-size: 18px; }
 .sheet .big-time { font: 600 34px/1.2 ui-monospace, Menlo, monospace; color: var(--red); margin: 6px 0 2px; }
 .sheet .steps { font-size: 15px; margin: 8px 0 14px; padding-left: 20px; }
@@ -182,6 +182,7 @@ details summary { cursor: pointer; color: var(--navy); font-weight: 600; font-si
 /* 边看边录 */
 .cam { position: fixed; inset: 0; background: #000; color: #f4f4f6; }
 /* 预览按「录出来的样子」整张显示（不裁不放大），比例和屏幕不一样时上下或左右留黑边 */
+.cam .cam-exit { position: absolute; top: calc(6px + var(--safe-t)); left: max(8px, env(safe-area-inset-left)); z-index: 6; background: #10161cd9; color: #fff; padding: 10px 13px; border-radius: 22px; min-height: 44px; }
 .cam .live { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .cam .live.mirror { transform: scaleX(-1); }
 .cam video.live.src { opacity: 0; }   /* 网页在裁画面时：原画面藏在后面，显示裁好的那张 */
@@ -194,7 +195,7 @@ details summary { cursor: pointer; color: var(--navy); font-weight: 600; font-si
 .cam .prompter .pb.cur { opacity: 1; }
 .cam .prompter .fade-top { background: linear-gradient(rgba(0,0,0,.8), rgba(0,0,0,0)); }
 .cam .prompter .fade-bot { background: linear-gradient(rgba(0,0,0,0), rgba(0,0,0,.8)); }
-.cam .pr-bar { position: absolute; left: 0; right: 0; bottom: 0; background: rgba(10,10,12,.7); max-height: 62%; overflow-y: auto; }
+.cam .pr-bar { position: absolute; left: 0; right: 0; bottom: 0; padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); background: rgba(10,10,12,.7); max-height: 62%; overflow-y: auto; }
 .cam .shootrow { justify-content: space-between; }
 .cam .shootrow .side { flex: 1; display: flex; gap: 8px; }
 .cam .shootrow .side.right { justify-content: flex-end; }
@@ -232,7 +233,7 @@ h1 .who-tags, .c .who-tags { margin-left: 6px; }
 .pip .pipbox { margin: 0 0 10px; }
 .pip .pipbox video, .pip .pipwait { display: block; width: 100%; aspect-ratio: 4 / 3; background: #000; border-radius: 12px; }
 .pip .pipwait { display: flex; align-items: center; justify-content: center; color: #b9bec7; font-size: 14px; padding: 16px; text-align: center; box-sizing: border-box; }
-.pip .row2 { display: flex; margin: 0 0 12px; }
+.pip .row2 { display: flex; gap: 8px; margin: 0 0 12px; }
 .pip .btn.big { flex: 1; padding: 14px; font-size: 17px; }
 .pip .btn[disabled] { opacity: .45; }
 .pip .more { display: flex; flex-direction: column; gap: 10px; }
@@ -246,11 +247,15 @@ h1 .who-tags, .c .who-tags { margin-left: 6px; }
 .pip .btns .btn { flex: 1; }
 .pip .steps { font-size: 15px; padding: 12px 14px 12px 32px; }
 .pip .steps li { margin: 4px 0; }
-#piphold { position: fixed; left: 0; bottom: 0; width: 2px; height: 2px; overflow: hidden; opacity: .01; pointer-events: none; }
-#piphold video { width: 2px; height: 2px; }
 
 .count .cancel-count { position: absolute; top: 65%; pointer-events: auto; }
-.review { overflow-y: auto; }
+.review { overflow-y: auto; padding-left: max(14px, env(safe-area-inset-left)); padding-right: max(14px, env(safe-area-inset-right)); }
+.review #rclose { position: sticky; top: 0; z-index: 1; flex: none; }
+@media (orientation: landscape) and (max-height: 520px) {
+  .cam .pr-bar { max-height: 56%; padding-block: 4px; gap: 4px; }
+  .cam .shootrow { order: -1; }
+  .cam .shoot { width: 52px; height: 52px; }
+}
 .review video { min-height: 100px; }
 .review .btn { min-height: 44px; padding: 8px; font-size: 14px; }
 

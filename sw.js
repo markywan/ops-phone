@@ -2,7 +2,7 @@
 // 网页文件：有网先取新的（最多等 2.5 秒，取不到或太慢就用存下的），这样新版推上去以后手机打开一次就换新；
 // data.bin（加密的排期和文案）先取新的、取不到用存下的。
 // 改了网页文件就把 V 改一下（app.js 里的 APP_V 也跟着改），手机下次打开会换新的。
-const V = 'kb-2026-12-19a';
+const V = 'kb-2026-12-19b';
 const SHELL = ['./', 'index.html', 'app.js', 'style.css', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 
 self.addEventListener('install', e => {
@@ -10,7 +10,7 @@ self.addEventListener('install', e => {
   e.waitUntil(caches.open(V).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== V).map(k => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => /^kb-2026-/.test(k) && k !== V).map(k => caches.delete(k)))).then(() => self.clients.claim()));
 });
 self.addEventListener('fetch', e => {
   const req = e.request;
@@ -20,7 +20,11 @@ self.addEventListener('fetch', e => {
     e.respondWith(fetch(req, { cache: 'no-store' }).then(r => {
       if (r.ok) { const c = r.clone(); e.waitUntil(caches.open(V).then(x => x.put('data.bin', c))); }
       return r;
-    }).catch(() => caches.match('data.bin').then(r => r || Response.error())));
+    }).catch(() => caches.match('data.bin').then(r => {
+      if (!r) return Response.error();
+      const headers = new Headers(r.headers); headers.set('X-KB-Cache', '1');
+      return new Response(r.body, { headers });
+    })));
     return;
   }
   e.respondWith((async () => {

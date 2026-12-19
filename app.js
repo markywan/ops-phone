@@ -57,8 +57,12 @@ const KV = {
   async set(k, v) {
     try {
       const db = await this.open();
-      await new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); });
-    } catch (e) { LS.set('kv.' + k, v); }
+      await new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = res; t.onerror = t.onabort = () => rej(t.error); });
+      LS.del('kv.' + k); return true;
+    } catch (e) {
+      LS.set('kv.' + k, v);
+      return JSON.stringify(LS.get('kv.' + k)) === JSON.stringify(v);
+    }
   },
   async del(k) {
     try {
@@ -120,48 +124,81 @@ async function fetchEnv() {
   }
   const r = await fetch('data.bin?t=' + Date.now(), { cache: 'no-store' });
   if (!r.ok) throw new Error('HTTP ' + r.status);
-  return { env: await r.json(), via: '网页' };
+  return { env: await r.json(), via: '网页', cached: r.headers.get('X-KB-Cache') === '1' };
 }
 
-async function refresh(quiet) {
-  let got = null;
-  try { got = await fetchEnv(); A.offline = navigator.onLine === false; } catch (e) { A.offline = true; }
-  if (got) {
-    A.env = got.env;
-    if (A.K && got.env.salt !== A.K.salt) {  // 电脑上换了看稿密码
-      A.saltChanged = true; A.needPw = true;
-    } else if (A.K) {
-      try {
-        const d = await openEnv(got.env, A.K);
-        if (!A.data || d.gen !== A.data.gen) { A.data = d; build(); }
-        A.via = got.via; A.fetchedAt = Date.now();
-        await KV.set('env', got.env);
-      } catch (e) { A.needPw = true; }
-    } else A.needPw = true;
+function pinned() {
+  return ['cam', 'p', 'pip'].includes(route.name) || C.busy || A.editing ||
+    (document.activeElement?.id !== 'pw' && /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || '')) || !$('#sheet').classList.contains('hidden');
+}
+function newer(a, b) {
+  if (!b) return true;
+  if (a.rev || b.rev) return (a.rev || 0) > (b.rev || 0);
+  return (a.gen || '') > (b.gen || '');
+}
+async function acceptBundle(got) {
+  const d = await openEnv(got.env, A.K);
+  if (!newer(d, A.next?.data || A.data)) return false;
+  if (A.data && pinned()) {
+    A.next = { data: d, env: got.env };
+    if (!$('#new-version')) {
+      const tip = document.createElement('div');
+      tip.id = 'new-version'; tip.textContent = '电脑有更新，退出当前页后切换';
+      document.body.appendChild(tip);
+    }
+    return false;
   }
+  A.next = null; A.env = got.env; A.data = d;
+  build();
+  await KV.set('env', got.env);
+  return true;
+}
+async function refresh(quiet) {
+  const seq = A.request = (A.request || 0) + 1;
+  let changed = false;
+  try {
+    const got = await fetchEnv();
+    if (seq !== A.request) return;
+    A.offline = !!got.cached || navigator.onLine === false;
+    if (!A.K || got.env.salt !== A.K.salt) {
+      if (!got.cached || !A.data) {
+        A.env = got.env; A.saltChanged = !!A.K; A.needPw = true;
+        if (A.saltChanged && pinned()) toast('当前稿已固定，退出后请重新解锁', 'err');
+      }
+    } else {
+      changed = await acceptBundle(got);
+      A.via = got.via; A.fetchedAt = Date.now();
+    }
+  } catch { if (seq === A.request) A.offline = true; }
+  if (seq !== A.request) return;
   pushEvents();
-  if (!quiet || A.needPw) render();
-  else renderTop();
+  if ((!quiet || A.needPw || changed) && (!A.data || !pinned())) {
+    const y = window.scrollY;
+    render(); window.scrollTo(0, y);
+  } else renderTop();
 }
 
-const APP_V = '12-19a';   // 和 sw.js 的 V 一起改，页面上显示，方便看手机是不是新版
+const APP_V = '12-19b';   // 和 sw.js 的 V 一起改，页面上显示，方便看手机是不是新版
 async function boot() {
   if ('serviceWorker' in navigator) {
     // 新版装好接手时自动刷新一次（在边看边录页、正在滚稿就不刷，下次打开再换）
     const had = !!navigator.serviceWorker.controller; let reloading = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!had || reloading || route.name === 'cam' || camRecording() || (PR.p && PR.p.playing)) return;
+      if (!had || reloading || pinned() || unsaved.size) return;
       reloading = true; location.reload();
     });
     navigator.serviceWorker.register('sw.js').then(r => r && r.update && r.update()).catch(() => { });
   }
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { }
-  A.events = (await KV.get('events')) || [];
+  await listTakes();
+  const fallback = LS.get('kv.events');
+  A.events = fallback || (await KV.get('events')) || [];
+  A.storedIds = new Set(fallback ? [] : A.events.map(eventId));
   A.keyRec = await KV.get('keys');
   if (A.keyRec) { try { A.K = await importKeys(A.keyRec); } catch (e) { A.K = null; } }
   const cached = await KV.get('env');
   if (A.K && cached) {
-    try { A.data = await openEnv(cached, A.K); A.env = cached; A.via = '本机存的'; build(); } catch (e) { }
+    try { A.data = await openEnv(cached, A.K); A.env = cached; A.via = '本机存的'; A.offline = true; build(); } catch (e) { }
   }
   if (!A.data && !A.K) A.needPw = true;
   render();
@@ -187,7 +224,15 @@ function withAdded(base) {
 }
 function build() {
   const d = A.data || {};
-  M.scripts = d.scripts || {}; M.files = d.files || {}; M.state = d.state || { topics: {} }; M.cfg = d.cfg || {};
+  M.scripts = d.scripts || {}; M.files = d.files || {}; M.cfg = d.cfg || {};
+  const receipts = new Set(d.seen || []), conflicts = new Set(d.conflicts || []);
+  const left = A.events.filter(e => !receipts.has(eventId(e)));
+  if (left.length !== A.events.length) { A.events = left; saveEvents(); }
+  M.state = { topics: { ...d.state?.topics } };
+  for (const e of A.events) {
+    if (conflicts.has(eventId(e))) e.conflict = true;
+    if (e.ev === 'edit') M.state.topics[e.id] = { ...M.state.topics[e.id], [e.key]: e.value };
+  }
   M.topics = (d.topics || []).map(t => ({ ...t }));
   M.byId = {}; M.subs = []; M.days = {};
   M.topics.forEach(t => {
@@ -217,7 +262,12 @@ const fi = t => M.files[t.id] || { raw: 0, final: 0, cleaned: false };
 const isRec = t => ov(t.id).rec ?? (fi(t).raw > 0 || !!fi(t).cleaned);
 const isEdit = t => ov(t.id).edit ?? (fi(t).final > 0);
 const platsOf = t => withAdded(t.platforms && t.platforms.length ? t.platforms : M.cfg.platforms || []);
-const isPub = t => { const ps = platsOf(t); const p = ov(t.id).pub || {}; return ps.length > 0 && ps.every(x => p[x]); };
+function pubFor(t, p) {
+  const o = ov(t.id), dates = o.pub || {};
+  const from = !dates[p] && p === '今日头条' && M.cfg.douyin_toutiao !== false && platsOf(t).includes('抖音') ? '抖音' : p;
+  return { date: dates[from], sched: o.scheduled?.[from], follow: from !== p };
+}
+const isPub = t => { const ps = platsOf(t); return ps.length > 0 && ps.every(x => pubFor(t, x).date); };
 function hasScript(t) {
   if (t.kind === 'sub') { const r = M.byId[t.refId]; return !!(r && (((M.scripts[r.id] || {}).key_lines || []).length || (r.english || []).length)); }
   return !!M.scripts[t.id];
@@ -235,6 +285,7 @@ function marksAll() {
     if (seen.has(e.ts + '-' + e.r)) continue; // 电脑已经收过这条，以电脑上的为准
     if (e.ev === 'start') m[e.mk] = Object.assign(m[e.mk] || { n: 0 }, { mk: e.mk, id: e.id, label: e.label, t0: e.t, how: e.how, dev: e.dev, up: e.up ? 1 : 0 });
     else if (m[e.mk]) {
+      m[e.mk].mac = false;
       if (e.ev === 'end') m[e.mk].t1 = e.t;
       if (e.ev === 'void') m[e.mk].void = true;
       if (e.ev === 'fix') { m[e.mk].id = e.id; m[e.mk].label = e.label; }
@@ -244,18 +295,62 @@ function marksAll() {
   return Object.values(m).sort((a, b) => b.t0 - a.t0);
 }
 const marksOf = t => marksAll().filter(x => x.id === t.id && !x.void);
-const phoneRec = t => marksOf(t).length > 0;
-const pendCount = () => A.events.filter(e => !e.up).length;
-
-async function saveEvents() { await KV.set('events', A.events); updatePendBadge(); }
-async function addEvent(ev) {
-  ev.ts = Date.now(); ev.r = Math.random().toString(36).slice(2, 8); ev.up = 0;
-  A.events.push(ev);
-  if (A.events.length > 3000) A.events = A.events.slice(-3000);
-  await saveEvents();
-  pushEvents();
+const phoneRec = t => marksOf(t).some(m => m.t1 || m.n);
+const eventId = e => e.ts + '-' + e.r;
+const pendCount = () => A.events.length;
+const remoteValue = (id, key) => A.data?.state?.topics?.[id]?.[key] ?? null;
+function syncLine() {
+  const c = A.events.filter(e => e.conflict).length, n = A.events.filter(e => !e.up && !e.conflict).length;
+  const sent = pendCount() - n - c;
+  if (A.storageError) return '本机保存失败，请勿关闭';
+  return [c && `${c} 项冲突待核对`, n && (A.data?.gh?.token ? `${n} 项待发送` : `${n} 项仅在本机`),
+    sent && `${sent} 项已发送，等电脑确认`].filter(Boolean).join(' · ') || '没有待同步操作';
 }
-function newMk() { return `${devName().replace(/[^A-Za-z0-9]/g, '') || 'dev'}-${Date.now()}`; }
+
+async function saveEvents() {
+  // 扫码会另开窗口。读和写在同一个事务里，只更新本页实际增删的操作。
+  const rows = A.events.map(e => ({ ...e })), known = A.storedIds || new Set();
+  const next = new Set(rows.map(eventId));
+  A.storedIds = next;
+  let ok = false;
+  try {
+    await takeDB(kv => {
+      const read = kv.get('events');
+      read.onsuccess = () => {
+        const saved = new Map((read.result || []).map(e => [eventId(e), e]));
+        for (const id of known) if (!next.has(id)) saved.delete(id);
+        for (const e of rows) {
+          const id = eventId(e), old = saved.get(id);
+          if (old) { e.up ||= old.up; if (old.conflict) e.conflict = true; }
+          if (old || !known.has(id)) saved.set(id, e);
+        }
+        kv.put([...saved.values()].sort((a, b) => a.ts - b.ts), 'events');
+      };
+    });
+    LS.del('kv.events'); ok = true;
+  } catch {
+    A.storedIds = new Set();
+    LS.set('kv.events', rows); ok = JSON.stringify(rows) === JSON.stringify(LS.get('kv.events'));
+  }
+  A.storageError = !ok;
+  if (!ok) toast('手机空间不足，操作尚未保存，请勿关闭', 'err');
+  updatePendBadge();
+  return ok;
+}
+function enqueue(ev) {
+  ev.ts = Math.max(Date.now(), (A.events.at(-1)?.ts || 0) + 1);
+  ev.r = crypto.getRandomValues(new Uint32Array(1))[0].toString(36); ev.up = 0;
+  A.events.push(ev);
+}
+async function addEvent(ev) {
+  enqueue(ev);
+  if (await saveEvents()) pushEvents();
+}
+function outgoing(e) {
+  const { up, conflict, ...payload } = e;
+  return payload;
+}
+function newMk() { return `take-${Date.now()}-${crypto.getRandomValues(new Uint32Array(1))[0].toString(16)}`; }
 async function startMark(t, how) {
   const mk = newMk(), t0 = nowSec();
   await addEvent({ ev: 'start', mk, id: t.id, label: coverOf(t), t: t0, dev: devName(), how });
@@ -267,25 +362,26 @@ const fixMark = (mk, t) => addEvent({ ev: 'fix', mk, id: t.id, label: coverOf(t)
 
 async function pushEvents() {
   const gh = A.data && A.data.gh;
-  if (!gh || !gh.token || !gh.repo || !A.K || A.pushing) { updatePendBadge(); return; }
-  if (!A.events.some(e => !e.up)) { A.pushErr = ''; updatePendBadge(); return; }
+  if (!gh || !gh.token || !gh.repo || !A.K || A.needPw || A.pushing) { updatePendBadge(); return; }
+  if (!A.events.some(e => !e.up && !e.conflict)) { A.pushErr = ''; updatePendBadge(); return; }
   A.pushing = true;
   try {
     for (const e of A.events) {
-      if (e.up) continue;
-      const env = await seal({ ev: e.ev, mk: e.mk, id: e.id, label: e.label, t: e.t, dev: e.dev, how: e.how }, A.K);
+      if (e.up || e.conflict) continue;
+      if (!A.K || A.needPw || A.data?.gh?.token !== gh.token) break;
+      const env = await seal(outgoing(e), A.K);
       const r = await fetch(`https://api.github.com/repos/${gh.repo}/contents/m/${e.ts}-${e.r}.json`, {
         method: 'PUT', headers: { Authorization: 'Bearer ' + gh.token, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: 'm', branch: 'marks', content: B64.enc(TE.encode(JSON.stringify(env))) }) });
-      if (r.ok || r.status === 422) { e.up = Date.now(); A.pushErr = ''; await saveEvents(); }
+      if (r.ok) { e.up = Date.now(); A.pushErr = ''; await saveEvents(); }
       else { A.pushErr = r.status === 401 ? 'GitHub 密钥失效了：在电脑的「手机看稿」里重新贴一个' : r.status === 404 ? '仓库里还没有 marks 分支，或者密钥没选这个仓库' : 'GitHub 返回 ' + r.status; break; }
     }
-  } catch (err) { A.pushErr = '现在没网，有网了自动传'; }
+  } catch (err) { A.pushErr = '发送中断，已保留待传操作'; }
   finally { A.pushing = false; updatePendBadge(); if (route.name === 'log') render(); }
 }
 function updatePendBadge() {
-  const gh = A.data && A.data.gh;
-  const n = gh && gh.token ? pendCount() : 0, b = $('#tab-pend');  // 电脑那边没开「传回电脑」就不催
+  const n = pendCount(), b = $('#tab-pend');
+  $$('[data-sync-status]').forEach(el => { el.textContent = syncLine(); });
   if (!b) return;
   b.textContent = n; b.classList.toggle('hidden', !n);
 }
@@ -560,7 +656,7 @@ function bindPromptSettings(root, pr, kind, getStream) {
   const setFace = v => { P.face = v; LS.set('pFace', v); pick('sface', v); applyFace(pr.box); };
   seg('sface', v => { if (v !== 'photo') return setFace(v); KV.get('facePhoto').then(x => x ? setFace('photo') : pickFacePhoto(() => setFace('photo'))); });
   on('sfacepick', 'click', () => pickFacePhoto(() => setFace('photo')));
-  seg('sq', v => { LS.set('camQ', v); if (!(C.rec && C.rec.state === 'recording')) openCam().catch(camErr); });
+  seg('sq', v => { LS.set('camQ', v); if (!C.busy) openCam().catch(camErr); });
   on('pread', 'click', e => { P.readFrac = P.readFrac < 0.3 ? 0.4 : 0.22; LS.set('pRead', P.readFrac); e.target.textContent = P.readFrac < 0.3 ? '整屏时读上面' : '整屏时读中间'; e.target.classList.toggle('on', P.readFrac < 0.3); pr.render(); });
   on('pmirror', 'click', e => { P.mirror = !P.mirror; LS.set('pMirror', P.mirror); e.target.classList.toggle('on', P.mirror); pr.render(); });
   on('pcount', 'click', e => { P.countdown = !P.countdown; LS.set('pCount', P.countdown); e.target.classList.toggle('on', P.countdown); });
@@ -576,7 +672,15 @@ function countdown(box, n = 3) {
   return new Promise(res => {
     if (!P.countdown) return res();
     const el = document.createElement('div'); el.className = 'count'; box.appendChild(el);
-    const tick = () => { if (n <= 0) { el.remove(); return res(); } el.textContent = n--; setTimeout(tick, 1000); };
+    if (box.classList.contains('cam')) {
+      const cancel = document.createElement('button');
+      cancel.className = 'btn cancel-count'; cancel.textContent = '取消倒数';
+      cancel.onclick = () => { C.seq++; C.busy = ''; el.remove(); res(); };
+      el.appendChild(cancel);
+    }
+    const tick = () => { if (n <= 0) { el.remove(); return res(); } let number = el.querySelector('span');
+      if (!number) { number = document.createElement('span'); el.appendChild(number); }
+      number.textContent = n--; setTimeout(tick, 1000); };
     tick();
   });
 }
@@ -604,7 +708,13 @@ function leaving(prev) {
 }
 function render() {
   const prev = route; route = parseRoute();
-  if (prev.name !== route.name || prev.arg !== route.arg) leaving(prev);
+  if (prev.name !== route.name || prev.arg !== route.arg) {
+    leaving(prev);
+    if (A.next && !A.needPw && !A.editing) {
+      A.data = A.next.data; A.env = A.next.env; A.next = null;
+      $('#new-version')?.remove(); build(); KV.set('env', A.env);
+    }
+  }
   const app = $('#app');
   const full = route.name === 'p' || route.name === 'cam';
   document.body.classList.toggle('full', full && !A.needPw);
@@ -625,7 +735,7 @@ function topBar(title, sub, back) {
 }
 function dataLine() {
   const gen = A.data && A.data.gen ? A.data.gen.slice(5, 16) : '';
-  return `<span class="dot ${A.offline ? 'off' : ''}"></span>${A.offline ? '没网，用的是存在手机上的' : '已是最新'} · 电脑上更新于 ${esc(gen)}`;
+  return `<span class="dot ${A.offline ? 'off' : ''}"></span>${A.offline ? '没网，用的是存在手机上的' : '已读取同步包'} · 电脑上更新于 ${esc(gen)}`;
 }
 function renderTop() { const s = $('#top-sub'); if (s && route.name === 'today') s.innerHTML = dataLine(); }
 
@@ -638,7 +748,7 @@ function pageLock(el) {
     <form id="lockf"><input type="password" id="pw" autocomplete="current-password" placeholder="看稿密码" autofocus>
     <button class="btn pri block" type="submit" id="pwbtn">打开</button></form>
     <div class="err" id="pwerr"></div>
-    ${!standalone() && /iPhone|iPad/.test(navigator.userAgent) ? '<p class="small">打开后建议点 Safari 下方的「分享」→「添加到主屏幕」：以后从桌面点开，没网也能看，记录也不会被 Safari 清掉。</p>' : ''}
+    ${!standalone() && /iPhone|iPad/.test(navigator.userAgent) ? '<p class="small">打开后建议点 Safari 下方的「分享」→「添加到主屏幕」：以后从桌面点开，没网也能看，未导出的视频仍请及时保存。</p>' : ''}
   </div>`;
   $('#lockf').addEventListener('submit', async e => {
     e.preventDefault();
@@ -699,7 +809,8 @@ function chips(t, noWho) {
     c.push(`<span class="chip ${got ? 'ok' : 'ph'}">${got ? '已进电脑' : '手机已录'}</span>`);
   }
   if (isEdit(t)) c.push('<span class="chip ok">已剪</span>');
-  if (isPub(t)) c.push('<span class="chip ok">已发</span>');
+  if (ov(t.id).retake) c.push('<span class="chip ph">要重录</span>');
+  if (isPub(t)) c.push(platsOf(t).some(x => pubFor(t, x).sched) ? '<span class="chip ph">含定时</span>' : '<span class="chip ok">已发</span>');
   if (!hasScript(t)) c.push('<span class="chip">还没文案</span>');
   return c.join('');
 }
@@ -725,9 +836,11 @@ function pageToday(el) {
   const next = [];
   for (let i = 1; i <= 7; i++) { const x = M.days[addDays(d, i)]; if (x) { x.mains.forEach(t => next.push(t)); if (x.sub) next.push(x.sub); } }
   const overdue = allItems().filter(t => t.eff && t.eff < d && hasScript(t) && notDone(t)).sort((a, b) => (a.eff < b.eff ? 1 : -1));
-  const waiting = marksAll().filter(m => !m.void && !m.n && M.byId[m.id] && !isRec(M.byId[m.id]));
+  const waiting = marksAll().filter(m => m.t1 && !m.void && !m.n && M.byId[m.id] && !isRec(M.byId[m.id]));
   const main = todays.find(t => t.kind !== 'sub') || todays[0];
   el.innerHTML = topBar(`今天 ${md2(d)} 周${wd(d)}`, dataLine()) + `<div class="wrap">
+    ${recoverCard()}
+    <a class="card sync-link" href="#log">${A.data.gh?.token ? '双向同步' : '同一 Wi-Fi 扫码同步'} · <span data-sync-status>${syncLine()}</span> ›</a>
     ${main ? `<div class="today-big">
       <div class="k">今天排的</div>
       <a href="#t/${esc(main.id)}" data-list="today" class="row-link"><div class="c">${esc(coverOf(main))}</div><div class="t">${esc(main.title || '')}</div></a>
@@ -737,8 +850,8 @@ function pageToday(el) {
     ${todays.filter(t => t !== main).length ? `<div class="card"><h2>今天还有</h2>${todays.filter(t => t !== main).map(t => row(t, 'today')).join('')}</div>` : ''}
     ${day && day.node && main ? `<div class="note">📌 ${esc(day.node)}</div>` : ''}
     ${waiting.length ? `<div class="card"><h2>手机上录了、还没进电脑 <span class="n">${waiting.length} 次</span></h2>
-      ${waiting.slice(0, 8).map(m => `<div class="row"><div class="d"><b>${md2(dayOf(m.t0))}</b>${hm(m.t0)}</div><div class="m"><div class="c">${esc(m.label || m.id)}</div><div class="t">${esc(m.dev || '')} · ${m.how === 'web' ? '网页里录的' : '相机录的'} · ${m.up ? '记录已传到电脑' : '记录还没传（有网自动传）'}</div></div></div>`).join('')}
-      <div class="small muted" style="padding:6px 2px 2px">回去用线把手机插到 Mac 上（解锁一下），视频会自动拉过去归到这几条。</div></div>` : ''}
+      ${waiting.slice(0, 8).map(m => `<div class="row"><div class="d"><b>${md2(dayOf(m.t0))}</b>${hm(m.t0)}</div><div class="m"><div class="c">${esc(m.label || m.id)}</div><div class="t">${esc(m.dev || '')} · ${m.how === 'web' ? '网页里录的' : '相机录的'} · ${m.mac ? '记录已进电脑' : m.up ? '等电脑确认' : '记录仅在本机'}</div></div></div>`).join('')}
+      <div class="small muted" style="padding:6px 2px 2px">视频单独传。相册原片可插线，文件里的录像请用工作台同一 Wi-Fi 传片。</div></div>` : ''}
     <div class="two">
     <div class="card"><h2>接下来 7 天 <span class="n">${next.length} 条</span></h2>${next.map(t => row(t, 'today')).join('') || '<div class="empty">没有了。</div>'}</div>
     <div class="card"><h2>之前排的、还没录 <span class="n">${overdue.length} 条</span></h2>${overdue.slice(0, 12).map(t => row(t, 'today')).join('') || '<div class="empty">都录了。</div>'}
@@ -772,6 +885,77 @@ function pageAll(el) {
   draw();
 }
 
+const fieldNames = { note: '备注', date: '排期', retake: '重录', bestTake: '最佳遍次', readRev: '已读版本' };
+function syncTopic(t, sc) {
+  const o = ov(t.id);
+  const pub = platsOf(t).map(p => {
+    const a = pubFor(t, p);
+    return a.date ? esc(p + (a.follow ? ' 随抖音' : '') + (a.sched ? ' 定时 ' + a.sched.replace('T', ' ') : ' 已登记 ' + a.date)) : '';
+  }).filter(Boolean);
+  return `<div class="card sync-topic"><h2>拍摄进度 <span class="n">${sc?.rev ? o.readRev === sc.rev ? '这版已读' : o.readRev ? '正文已更新' : '未标已读' : ''}</span></h2>
+    <div class="small">${o.retake ? '需要重录 · ' : ''}${o.bestTake ? '已选最佳遍次 · ' : ''}${fi(t).raw} 段在电脑</div>
+    ${o.note ? `<p class="sync-note">${esc(o.note)}</p>` : ''}
+    ${pub.length ? `<div class="small muted">${pub.join(' · ')}</div>` : ''}
+    <div class="sync-actions">
+      <button class="btn sm" data-act="edit-progress" data-id="${esc(t.id)}">备注与拍摄安排</button>
+      ${sc?.rev && o.readRev !== sc.rev ? `<button class="btn sm" data-act="read" data-id="${esc(t.id)}">标记这版已读</button>` : ''}
+    </div><a class="small muted" href="#log" data-sync-status>${syncLine()}</a></div>`;
+}
+function editProgress(id) {
+  const t = M.byId[id], o = ov(id), takes = new Map();
+  for (const m of marksOf(t)) if (m.t1) takes.set(m.mk, `手机 · ${md2(dayOf(m.t0))} ${hm(m.t0)}`);
+  for (const [i, f] of (fi(t).takes || []).entries()) takes.set(f.mk, `电脑第 ${i + 1} 段 · ${md2(dayOf(f.mtime))} ${hm(f.mtime)}`);
+  if (o.bestTake && !takes.has(o.bestTake)) takes.set(o.bestTake, '之前选择的遍次（请核对）');
+  const sh = $('#sheet');
+  sh.innerHTML = `<div class="box sync-form"><h3>${esc(id)} · 拍摄安排</h3>
+    ${t.kind !== 'sub' ? `<label>排期（清空改回备用）<input id="sync-date" type="date" value="${esc(t.eff)}"></label>` : ''}
+    <label>备注或改稿建议<textarea id="sync-note" rows="4" maxlength="8000">${esc(o.note || '')}</textarea></label>
+    <label>最佳遍次<select id="sync-best"><option value="">暂不指定</option>${[...takes].map(([mk, label]) =>
+      `<option value="${esc(mk)}" ${mk === o.bestTake ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></label>
+    <label><input type="checkbox" id="sync-retake" ${o.retake ? 'checked' : ''}> 需要重录</label>
+    <div class="small muted">${A.data.gh?.token ? '联网后发送，以电脑回执为准。' : '保存在此设备，在电脑「手机看稿」扫码同步。'} 原片另传。</div>
+    <div class="btns"><button class="btn" data-act="sheetclose">取消</button><button class="btn pri" id="sync-ok">保存</button></div></div>`;
+  sh.classList.remove('hidden');
+  $('#sync-ok').onclick = async () => {
+    const patch = {};
+    if ($('#sync-date') && $('#sync-date').value !== t.eff) patch.date = $('#sync-date').value;
+    if ($('#sync-note').value !== (o.note || '')) patch.note = $('#sync-note').value;
+    if ($('#sync-best').value !== (o.bestTake || '')) patch.bestTake = $('#sync-best').value;
+    if ($('#sync-retake').checked !== !!o.retake) patch.retake = $('#sync-retake').checked;
+    if (await editFields(t, patch)) { closeSheet(); render(); }
+  };
+}
+async function editFields(t, patch) {
+  for (const key of Object.keys(patch)) {
+    if (A.events.some(e => e.ev === 'edit' && e.id === t.id && e.key === key && e.conflict)) {
+      toast('这项有两份修改，请先到「记录」核对', 'err'); return false;
+    }
+  }
+  for (const [key, value] of Object.entries(patch)) {
+    const base = ov(t.id)[key] ?? null;
+    if (base !== value) enqueue({ ev: 'edit', id: t.id, key, base, value, planDate: t.date || '' });
+  }
+  const saved = await saveEvents();
+  if (saved) { build(); pushEvents(); toast(A.data.gh?.token ? '已暂存，等待电脑确认' : '已存本机，等待扫码同步', 'ok'); }
+  return saved;
+}
+function syncConflicts() {
+  return A.events.filter(e => e.conflict).map(e => {
+    const text = v => v === true ? '需要' : v === false ? '不需要' : v || '未设置';
+    return `<div class="card sync-topic"><h2>${esc(e.id)} · ${esc(fieldNames[e.key])}有冲突</h2>
+      <p class="sync-note">本机　${esc(text(e.value))}</p><p class="sync-note">电脑　${esc(text(remoteValue(e.id, e.key)))}</p>
+      <div class="sync-actions"><button class="btn" data-act="resolve" data-key="${eventId(e)}">用电脑的</button>
+      ${e.key === 'readRev' ? '' : `<button class="btn" data-act="resolve" data-local="1" data-key="${eventId(e)}">用本机的</button>`}</div></div>`;
+  }).join('');
+}
+async function resolveMobile(d) {
+  const e = A.events.find(x => eventId(x) === d.key && x.conflict);
+  if (!e || !confirm('确认保留所选版本？')) return;
+  A.events = A.events.filter(x => x !== e);
+  if (d.local) enqueue({ ev: 'edit', id: e.id, key: e.key, base: remoteValue(e.id, e.key), value: e.value, planDate: M.byId[e.id]?.date || '' });
+  await saveEvents(); build(); render(); pushEvents();
+}
+
 // ---------- 一条题 ----------
 function pageTopic(el) {
   const t = M.byId[route.arg];
@@ -796,6 +980,7 @@ function pageTopic(el) {
       <a class="btn pri" href="#p/${esc(t.id)}"><span>▶</span>提词</a>
       <button class="btn red" data-act="rec" data-id="${esc(t.id)}"><span>●</span>开录·用相机</button>
     </div>
+    ${syncTopic(t, sc)}
     ${meta.notes ? `<div class="note">📌 录前提醒：${inline(meta.notes)}</div>` : ''}
     ${keys.length || wrong ? `<div class="keys"><div class="k">这条要教的英文</div>
       ${wrong ? `<div class="en"><span class="wrong">${esc(wrong.replace(/\*\*/g, ''))}</span> <span class="small" style="color:#ff9c9c">✗ 常见错句</span></div>` : ''}
@@ -811,11 +996,11 @@ function pageTopic(el) {
   </div>`;
 }
 function markRow(m) {
-  const st = m.void ? '不算' : m.n ? `已进电脑 ${m.n} 段` : '等插线拉视频';
+  const st = m.void ? '不算' : m.n ? `已进电脑 ${m.n} 段` : m.t1 ? '等原片进电脑' : '仅开录，未确认录完';
   const dur = m.t1 ? ` · ${fmtSec(m.t1 - m.t0)}` : '';
   return `<div class="mrow ${m.void ? 'void' : ''}"><div class="tm">${md2(dayOf(m.t0))} ${hm(m.t0)}</div>
     <div class="grow"><div>${esc(m.label || m.id)} <span class="muted small">${esc(m.id)}</span></div>
-    <div class="small muted">${esc(m.dev || '')} · ${m.how === 'web' ? '网页录' : '相机录'}${dur} · ${m.up ? '' : '记录待传 · '}${st}</div></div>
+    <div class="small muted">${esc(m.dev || '')} · ${m.how === 'web' ? '网页录' : '相机录'}${dur} · ${m.mac ? '记录已确认 · ' : m.up ? '等电脑确认 · ' : '记录待传 · '}${st}</div></div>
     ${m.void ? '' : `<button class="btn sm" data-act="mfix" data-mk="${esc(m.mk)}">改</button>`}</div>`;
 }
 
@@ -962,13 +1147,16 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const camRecording = () => !!(C.rec && C.rec.state === 'recording');
 function camClose() {
   C.seq++;   // 还在开的摄像头作废
-  if (camRecording()) { try { C.rec.stop(); } catch (e) { } }
+  clearTimeout(C.rotT);
+  if (camRecording()) camStop(true);
+  if (C.busy === 'count') C.busy = '';
+  if (C.review && !C.review.saving) closeReview();
   clearInterval(C.timer); stopStream();
   window.removeEventListener('resize', camRotate);
 }
 function camRotate() {   // 转了屏（横竖换了）：没在录就按新方向重开摄像头
   clearTimeout(C.rotT);
-  C.rotT = setTimeout(() => { if (route.name === 'cam' && !camRecording() && (innerWidth > innerHeight) !== C.land) openCam().catch(camErr); }, 700);
+  C.rotT = setTimeout(() => { if (route.name === 'cam' && !C.busy && (innerWidth > innerHeight) !== C.land) openCam().catch(camErr); }, 700);
 }
 const camSay = t => { const x = $('#caminfo'); if (x) x.textContent = t; };
 // 向摄像头要画面。iPhone 17 的前置（方形传感器）竖着拿也只给网页横画面，网页再裁成竖的就只剩中间一窄条、像放大了。
@@ -1124,6 +1312,10 @@ function pageCam(el) {
       <div class="info" id="caminfo" style="text-align:center">正在打开摄像头…</div>
     </div></div>`;
   if (mime === null || !navigator.mediaDevices) { $('#caminfo').textContent = '这个浏览器不能在网页里录像，请用「开录·用相机」'; return; }
+  const intro = document.createElement('div'); intro.className = 'cam-intro';
+  const sc = M.scripts[t.refId || t.id];
+  intro.textContent = (sc?.mtime ? new Date(sc.mtime * 1000).toLocaleString() + ' · ' : '') + (promptBlocks(t)[0]?.text || '').slice(0, 38);
+  $('.cam').appendChild(intro);
   const pr = PR.p = new Prompter($('#prompter'), { fontKey: 'camFont', strip: () => true });
   pr.setBlocks(promptBlocks(t)); applyFace(pr.box);
   pr.onchange = () => { $('#cplay').textContent = pr.playing ? '❚❚ 暂停' : '▶ 滚屏'; voiceStat(pr); };
@@ -1134,39 +1326,55 @@ function pageCam(el) {
   bindPromptSettings($('#cmore'), pr, 'cam', () => C.stream);
   $('#cmorebtn').addEventListener('click', () => { const on = !LS.get('camMore', false); LS.set('camMore', on); $('#cmore').classList.toggle('hidden', !on); });
   $('#cflip').addEventListener('click', async () => {
-    if (camRecording()) return toast('正在录，先停下', 'err');
+    if (C.busy) return toast('正在录，先停下', 'err');
     C.facing = C.facing === 'user' ? 'environment' : 'user'; LS.set('facing', C.facing);
     $('#cflip').textContent = '⟲ ' + (C.facing === 'user' ? '后置' : '前置');
     try { await openCam(); } catch (err) { camErr(err); }
   });
   $('#cshoot').addEventListener('click', async () => {
-    if (camRecording()) return camStop(t);
-    if (!C.stream) return toast('摄像头还没打开', 'err');
-    primeGate(pr);
-    pr.pause(); pr.seek(0);
-    $('#cmore').classList.add('hidden');   // 录的时候把设置收起来，少挡画面
-    await countdown($('.cam'));
-    C.chunks = [];
+    if (C.busy === 'recording') { if (Date.now() - C.t0 > 400) camStop(); return; }
+    if (C.busy) return;
+    const seq = C.seq;
+    C.busy = 'count'; intro.remove();
     try {
-      C.rec = new MediaRecorder(C.out || C.stream, Object.assign(mime ? { mimeType: mime } : {}, { videoBitsPerSecond: C.bps, audioBitsPerSecond: 160000 }));
-    } catch (err) { return toast('开不了录像：' + err.message, 'err'); }
-    C.rec.ondataavailable = e => { if (e.data && e.data.size) C.chunks.push(e.data); };
-    C.rec.onstop = () => camReview(t);
-    C.rec.start(1000);
-    camCount();
-    C.mark = await startMark(t, 'web');
-    C.t0 = Date.now();
-    $('#cshoot').classList.add('stop');
-    clearInterval(C.timer); C.timer = setInterval(() => { const x = $('#ctime'); if (x) x.innerHTML = `<span class="recdot"></span>${fmtSec((Date.now() - C.t0) / 1000)}`; }, 500);
-    await startPlay(pr, C.stream);
+      if (!C.out || !C.w || !C.h) throw Error('摄像头还没有画面');
+      primeGate(pr);
+      pr.pause(); pr.seek(0);
+      $('#cmore').classList.add('hidden');
+      const storage = await navigator.storage?.estimate?.().catch(() => null);
+      if (seq !== C.seq) return;
+      if (storage?.quota && storage.quota - storage.usage < 64 * 1024 * 1024)
+        throw Error('网页剩余空间不足 64 MB，请先导出旧录像或用系统相机');
+      await countdown($('.cam'));
+      if (seq !== C.seq || route.name !== 'cam') return;
+      const live = tr => tr.readyState === 'live' && tr.enabled && !tr.muted;
+      if (!C.stream.getAudioTracks().some(live) || !C.stream.getVideoTracks().some(live) ||
+          !C.out.getVideoTracks().some(live) || !$('#live').videoWidth) throw Error('请检查画面和麦克风权限');
+      const rec = new MediaRecorder(C.out, { mimeType: mime || undefined, videoBitsPerSecond: C.bps, audioBitsPerSecond: 160000 });
+      const meta = { id: t.id, label: coverOf(t), mk: newMk(), dev: devName(), t0: nowSec(), type: rec.mimeType || mime, w: C.w, h: C.h };
+      const take = { meta, seq, chunks: [], written: Promise.resolve() };
+      rec.ondataavailable = e => { if (e.data?.size) storeChunk(take, e.data); };
+      rec.onerror = () => { if (rec === C.rec) camStop(true); };
+      rec.onstop = () => finishTake(take);
+      rec.start(1000);
+      C.rec = rec; C.take = take; C.busy = 'recording';
+      C.t0 = Date.now(); camCount();
+      for (const tr of C.stream.getTracks()) tr.addEventListener('ended', () => {
+        if (rec === C.rec && camRecording()) camStop(true);
+      }, { once: true });
+      $('#cshoot').classList.add('stop');
+      C.timer = setInterval(() => { const x = $('#ctime'); if (x) x.innerHTML = `<span class="recdot"></span>${fmtSec((Date.now() - C.t0) / 1000)}`; }, 500);
+      startPlay(pr, C.stream).catch(() => toast('提词未开始，录像仍在继续', 'err'));
+    } catch (err) { toast('录制提示：' + err.message, 'err'); }
+    finally { if (seq === C.seq && C.busy === 'count') C.busy = ''; }
   });
   const camOpt = (id, key, conv) => $('#' + id).addEventListener('click', e => {
     const b = e.target.closest('button[data-v]'); if (!b) return;
-    if (camRecording()) return toast('正在录，停下来再换', 'err');
+    if (C.busy) return toast('正在录，停下来再换', 'err');
     LS.set(key, conv(b.dataset.v)); $$('#' + id + ' button').forEach(x => x.classList.toggle('on', x === b));
     openCam().catch(camErr);
   });
-  $('#camrefit').addEventListener('click', () => { if (camRecording()) return; LS.set('camFit2', {}); openCam().catch(camErr); });
+  $('#camrefit').addEventListener('click', () => { if (C.busy) return; LS.set('camFit2', {}); openCam().catch(camErr); });
   camOpt('cori', 'camOri', v => v);
   camOpt('czoom', 'camZoom', v => +v);
   window.addEventListener('resize', camRotate);
@@ -1184,41 +1392,145 @@ function camErr(err) {
   const why = err && err.name === 'NotAllowedError' ? '没给摄像头和麦克风权限：Safari 地址栏左边「大小」→ 网站设置 → 相机、麦克风选允许' : '摄像头打不开：' + (err && err.message || err);
   if (x) x.textContent = why; else toast(why, 'err');
 }
-async function camStop() {
-  clearInterval(C.timer);
-  const secs = (Date.now() - (C.f0 || C.t0)) / 1000; C.fps = C.frames && secs > 1 ? Math.round(C.frames / secs) : 0;
-  if (PR.p) PR.p.pause();
-  if (C.mark) { await endMark(C.mark.mk); }
-  try { C.rec.stop(); } catch (e) { }
-  const b = $('#cshoot'); if (b) b.classList.remove('stop');
-  const m = $('#cmore'); if (m) m.classList.toggle('hidden', !LS.get('camMore', false));
+// 索引与对应分片同一次事务提交。断电后只能看到已完整提交的前缀。
+const unsaved = new Map();
+function takeDB(action) {
+  return KV.open().then(db => new Promise((resolve, reject) => {
+    const tx = db.transaction('kv', 'readwrite');
+    tx.onabort = () => reject(tx.error || Error('本机存储不可用'));
+    const request = action(tx.objectStore('kv'));
+    tx.oncomplete = () => resolve(request?.result);
+  }));
 }
-function camReview(t) {
-  const type = (C.rec && C.rec.mimeType) || (C.chunks[0] && C.chunks[0].type) || 'video/mp4';
-  C.blob = new Blob(C.chunks, { type }); C.chunks = [];
-  if (C.url) URL.revokeObjectURL(C.url);
-  C.url = URL.createObjectURL(C.blob);
-  const mk = C.mark && C.mark.mk;
-  const ext = /mp4/.test(type) ? 'mp4' : 'webm';
-  const d = new Date(); const name = `${t.id}_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.${ext}`;
-  const box = document.createElement('div'); box.className = 'review';
-  box.innerHTML = `<div class="row" style="border:0;color:#fff"><b>${esc(coverOf(t))}</b><span class="muted small">${C.w && C.h ? C.w + '×' + C.h + ' · ' : ''}${C.fps ? '每秒 ' + C.fps + ' 帧 · ' : ''}${(C.blob.size / 1e6).toFixed(0)} MB · ${fmtSec((Date.now() - C.t0) / 1000)}</span></div>
-    <video src="${C.url}" controls playsinline></video>
-    <div class="btns"><button class="btn gold" id="rsave">存到相册</button></div>
-    <div class="btns"><button class="btn" id="rredo">重录</button><button class="btn" id="rdrop">不要了</button></div>
-    <div class="small" style="color:#9aa">存好以后，回去插线时会和相机录的一样拉到电脑上，按时间归到 ${esc(t.id)}。</div>`;
-  document.body.appendChild(box);
-  const done = () => { box.remove(); if (C.url) { URL.revokeObjectURL(C.url); C.url = ''; } C.blob = null; C.mark = null; };
-  $('#rsave', box).addEventListener('click', async () => {
-    const file = new File([C.blob], name, { type });
-    try {
-      if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: name }); toast('在弹出来的菜单里选「存储视频」就进相册了', 'ok'); }
-      else { const a = document.createElement('a'); a.href = C.url; a.download = name; a.click(); toast('已下载到「文件」App 的下载里', 'ok'); }
-    } catch (err) { if (err.name !== 'AbortError') toast('没存成：' + err.message, 'err'); }
+function chunkRange(mk) { return IDBKeyRange.bound('part:' + mk + ':', 'part:' + mk + ':\uffff'); }
+function storeChunk(take, part) {
+  const index = take.chunks.push(part) - 1, meta = take.meta;
+  meta.type = part.type || meta.type;
+  const time = nowSec();
+  take.written = take.written.then(async () => {
+    if (take.failed) return;
+    const data = await part.arrayBuffer();
+    await takeDB(kv => {
+      kv.put(data, 'part:' + meta.mk + ':' + String(index).padStart(8, '0'));
+      kv.put({ ...meta, t1: time, interrupted: true, count: index + 1 }, 'take:' + meta.mk);
+    });
+  }).catch(() => {
+    take.failed = true;
+    camSay('空间不足或存储失败，请尽快停止并导出，不要刷新');
+    toast('录像暂存在本页，停止后请立即保存', 'err');
   });
-  $('#rredo', box).addEventListener('click', async () => { if (mk) await voidMark(mk); done(); toast('上一遍作废了，可以再录', 'ok'); });
-  $('#rdrop', box).addEventListener('click', async () => { if (!confirm('这一遍不要了？（视频没存的话就没了）')) return; if (mk) await voidMark(mk); done(); location.hash = 't/' + t.id; });
 }
+async function listTakes() {
+  let rows = [];
+  try { rows = await takeDB(kv => kv.getAll(IDBKeyRange.bound('take:', 'take:\uffff'))); } catch { }
+  const map = new Map(rows.map(r => [r.mk, r]));
+  unsaved.forEach(({ meta }) => map.set(meta.mk, meta));
+  A.takes = [...map.values()].filter(r => r.mk !== C.take?.meta.mk);
+}
+function recoverCard() {
+  return A.takes?.length ? `<div class="card"><h2>本机待保存 · ${A.takes.length} 遍</h2>
+    ${A.takes.map(m => `<button class="btn block" data-act="recover" data-mk="${esc(m.mk)}">${esc(m.id)} · ${md2(dayOf(m.t0))} ${hm(m.t0)} · ${m.interrupted ? '尝试恢复' : '回放并保存'}</button>`).join('')}</div>` : '';
+}
+async function recoverTake(mk) {
+  if (C.busy) return;
+  const meta = A.takes?.find(m => m.mk === mk);
+  if (!meta) return;
+  C.busy = 'recovering';
+  try {
+    const blob = unsaved.get(mk)?.blob || new Blob(await takeDB(kv => kv.getAll(chunkRange(mk))), { type: meta.type });
+    if (!blob.size) throw Error('没有读到分片');
+    camReview(meta, blob);
+  } catch { C.busy = ''; toast('暂时读不出，已保留分片', 'err'); }
+}
+function camStop(interrupted = false) {
+  if (C.busy !== 'recording') return;
+  C.busy = 'stopping';
+  clearInterval(C.timer);
+  C.take.meta.interrupted = interrupted; C.take.meta.t1 = nowSec();
+  const secs = (Date.now() - (C.f0 || C.t0)) / 1000;
+  C.take.meta.fps = C.frames && secs > 1 ? Math.round(C.frames / secs) : 0;
+  if (camRecording()) C.rec.stop();
+  PR.p?.pause();
+  $('#cshoot')?.classList.remove('stop');
+  $('#cmore')?.classList.toggle('hidden', !LS.get('camMore', false));
+}
+async function finishTake(take) {
+  clearInterval(C.timer);
+  C.busy = 'stopping';
+  const m = take.meta;
+  if (!m.t1) { m.t1 = nowSec(); m.interrupted = true; }
+  await take.written;
+  m.count = take.chunks.length;
+  const blob = new Blob(take.chunks, { type: m.type || 'video/mp4' });
+  if (blob.size && !take.failed) {
+    try { await takeDB(kv => kv.put(m, 'take:' + m.mk)); } catch { take.failed = true; }
+  }
+  if (take.failed) unsaved.set(m.mk, { meta: m, blob });
+  C.rec = null; C.take = null;
+  await listTakes();
+  C.busy = '';
+  if (!blob.size) return toast('没收到画面，未记为录完，请重试', 'err');
+  if (route.name === 'cam' && C.seq === take.seq) camReview(m, blob);
+  else {
+    toast('录像已中断，请在「记录」检查可恢复片段', 'err');
+    if (['today', 'log'].includes(route.name)) render();
+  }
+}
+function closeReview() {
+  C.review?.box.remove();
+  if (C.url) URL.revokeObjectURL(C.url);
+  C.url = ''; C.blob = null; C.review = null; C.busy = '';
+}
+function camReview(m, blob) {
+  const { id, mk } = m, type = blob.type.split(';')[0];
+  const name = `${id}_${mk}.${/mp4/.test(type) ? 'mp4' : 'webm'}`;
+  const box = document.createElement('div'); box.className = 'review';
+  C.busy = 'review'; C.blob = blob; C.url = URL.createObjectURL(blob);
+  const review = C.review = { box, saving: false };
+  box.innerHTML = `<div class="row" style="border:0;color:#fff"><b>${esc(m.label || id)}</b>
+    <span class="muted small">${m.w}×${m.h} · ${m.fps ? m.fps + ' 帧 · ' : ''}${(blob.size / 1e6).toFixed(1)} MB · ${fmtSec(m.t1 - m.t0)}</span></div>
+    <video src="${C.url}" controls playsinline></video>
+    <div class="small" id="review-note">${unsaved.has(mk) ? '仅暂存在本页，请立即导出。' : m.interrupted ? '录制曾中断，可能只有部分画面。' : ''}请先导出，再到相册或文件核实画面和声音。</div>
+    <div class="btns"><button class="btn gold" id="rsave">存到相册或文件</button></div>
+    <div class="btns"><button class="btn" id="rkeep">已保存，完成</button><button class="btn" id="rredo">保留，再录一遍</button></div>
+    <div class="btns"><button class="btn" id="rlater">稍后处理</button><button class="btn" id="rdrop">作废这一遍</button></div>`;
+  document.body.appendChild(box);
+  $('#rsave', box).onclick = async () => {
+    const file = new File([blob], name, { type });
+    try {
+      if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file], title: name });
+      else { const a = document.createElement('a'); a.href = C.url; a.download = name; a.click(); }
+      $('#review-note', box).textContent = '导出操作已返回，核实文件能正常回放后再点完成。';
+    } catch (err) { toast(err.name === 'AbortError' ? '已取消，可以再试' : '导出失败，请重试', 'err'); }
+  };
+  const complete = async mode => {
+    if (review.saving || !confirm(mode === 'drop' ? '确认作废并清除这一遍的本机草稿？' : '已在相册或文件里找到这一遍，确认能播放？确认后清除网页草稿，保留拍摄记录。')) return;
+    review.saving = true;
+    try {
+      if (mode !== 'drop') {
+        const old = marksAll().find(x => x.mk === mk);
+        if (!old) await addEvent({ ev: 'start', mk, id, label: m.label, t: m.t0, dev: m.dev, how: 'web' });
+        if (!old?.t1) await addEvent({ ev: 'end', mk, t: m.t1 });
+      } else if (marksAll().some(x => x.mk === mk)) await voidMark(mk);
+      if (A.storageError) throw Error('操作未保存');
+      try { await takeDB(kv => { kv.delete('take:' + mk); kv.delete(chunkRange(mk)); }); }
+      catch (err) { if (!unsaved.has(mk)) throw err; }
+      unsaved.delete(mk);
+      await listTakes(); closeReview();
+      if (mode === 'again' && route.name === 'cam') return;
+      if (route.name === 'cam' || mode === 'again') location.hash = (mode === 'again' ? 'cam/' : 't/') + id;
+      else render();
+    } catch { review.saving = false; toast('本机操作未完成，请保留导出文件并重试', 'err'); }
+  };
+  $('#rkeep', box).onclick = () => complete('keep');
+  $('#rredo', box).onclick = () => complete('again');
+  $('#rdrop', box).onclick = () => complete('drop');
+  $('#rlater', box).onclick = () => { if (!review.saving) { closeReview(); location.hash = 'log'; } };
+}
+window.addEventListener('beforeunload', e => {
+  if (camRecording() || C.busy === 'stopping' || unsaved.size || A.storageError) { e.preventDefault(); e.returnValue = ''; }
+});
+window.addEventListener('pagehide', () => { if (camRecording()) camStop(true); });
 
 // ---------- 记录 ----------
 function pageLog(el) {
@@ -1227,8 +1539,19 @@ function pageLog(el) {
   ms.forEach(m => { (byDay[dayOf(m.t0)] = byDay[dayOf(m.t0)] || []).push(m); });
   const gh = A.data && A.data.gh;
   const n = pendCount();
-  el.innerHTML = topBar('开录记录', `${ms.filter(m => !m.void).length} 次 · ${n ? n + ' 件待传' : '都传到电脑了'}`) + `<div class="wrap">
-    ${!gh || !gh.token ? `<div class="note">这些记录只存在这台${esc(devName())}上，给自己看。回家插线后，电脑听视频内容认是哪一条。（想让开录时间也传回电脑，在电脑工作台「手机看稿」页打开「开录传回电脑」。）</div>` : ''}
+  el.innerHTML = topBar('记录与同步', esc(syncLine())) + `<div class="wrap">
+    ${recoverCard()}${syncConflicts()}
+    <div class="card"><h2>同一 Wi-Fi 同步</h2>
+      <div id="lan-link" ${A.link ? '' : 'hidden'}><p class="small">仅在刚扫过自己电脑的传片码后使用。对端　${esc(A.link || '')}</p>
+      <button class="btn pri block" data-act="lan-send">和这台电脑同步</button></div>
+      <p id="lan-msg" class="small" role="status">${esc(A.linkMessage || '')}</p>
+      <details><summary>用加密文件回传</summary><p class="small">从这里导出后，扫电脑传片码选择该文件。无需提供密码或登录凭证。</p>
+      <button class="btn sm" data-act="lan-export">导出加密进度包</button></details></div>
+    <div class="card"><h2>同步状态</h2><p class="small">稿件　${dataLine()}</p>
+      <p class="small">操作　<span data-sync-status>${syncLine()}</span></p>
+      <p class="small">原片　${ms.filter(m => m.t1 && !m.void && !m.n).length} 遍未确认入库</p>
+      <div class="small muted">${gh?.token ? '有网自动发送，等电脑回执后才完成。' : '未开启远程回传。请在同一 Wi-Fi 下扫电脑「手机看稿」的传片码，点「同步进度」。'} 原片单独用相册插线或 Wi-Fi 传。</div>
+      <button class="btn sm" data-act="refresh">检查电脑回执</button></div>
     ${A.pushErr ? `<div class="note">${esc(A.pushErr)}</div>` : ''}
     ${n && gh && gh.token ? `<button class="btn block" data-act="push" style="margin-bottom:12px">现在传 ${n} 件到电脑</button>` : ''}
     ${Object.keys(byDay).sort().reverse().map(d => `<div class="card"><h2>${md2(d)} 周${wd(d)} <span class="n">${byDay[d].filter(m => !m.void).length} 次</span></h2><div class="marks">${byDay[d].map(markRow).join('')}</div></div>`).join('') || '<div class="card"><div class="empty">还没有。打开一条，点「开录」就会记在这里。</div></div>'}
@@ -1267,7 +1590,7 @@ function pageSet(el) {
   el.innerHTML = topBar('设置', '') + `<div class="wrap">
     <div class="card"><h2>数据</h2>
       <div class="small">电脑上更新于 ${esc(A.data && A.data.gen || '')}，${A.offline ? '现在没网，用的是存在这台设备上的一份' : '取自 ' + esc(A.via)}。</div>
-      <div class="small muted">开录记录：${gh.token ? '会自动传回电脑' + (pendCount() ? `，还有 ${pendCount()} 件没传` : '') : '只存在这台设备上（电脑那边没打开「开录传回电脑」）'}。</div>
+      <div class="small muted">进度同步　${gh.token ? '联网后自动回传' : '同一 Wi-Fi 扫码回传'} · ${syncLine()}。</div>
       <div class="btns" style="display:flex;gap:8px;margin:10px 0 4px"><button class="btn sm" data-act="refresh">立即刷新</button></div></div>
     <div class="card"><h2>这台设备</h2>
       <label class="small">名字（记录里分得清是手机还是平板录的）<input class="search" id="s-dev" value="${esc(devName())}"></label>
@@ -1567,21 +1890,68 @@ function pagePip(el) {
   make();
 }
 
+// 看稿页保留密码和本机数据。扫码页只转交密文，原片单独选择。
+async function progressPack() {
+  if (A.needPw || !A.K) throw Error('请重新解锁');
+  return seal({ type: 'koubo-progress', events: A.events.filter(e => !e.conflict).slice(0, 3000).map(outgoing) }, A.K);
+}
+async function sendLocal(file) {
+  try {
+    const pack = await progressPack();
+    if (file) {
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(new Blob([JSON.stringify(pack)], { type: 'application/json' }));
+      link.download = 'koubo-' + Date.now() + '.json'; link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+      return;
+    }
+    if (!A.link || !window.opener || window.opener.closed) throw Error('扫码页已关闭，请重新扫码');
+    A.linkMessage = '正在等待电脑回执，若停在这里，请切回扫码页。';
+    $('#lan-msg').textContent = A.linkMessage;
+    window.opener.postMessage({ type: 'kb-progress', env: pack }, A.link);
+  } catch (err) { toast(err.message, 'err'); }
+}
+window.addEventListener('message', async e => {
+  if (!window.opener || e.source !== window.opener || !/^http:\/\/(?:\d{1,3}\.){3}\d{1,3}(:\d+)?$/.test(e.origin)) return;
+  if (e.data?.type === 'kb-connect' && location.hash === '#log') {
+    A.link = e.origin;
+    if (!A.needPw && A.data && !pinned()) render();
+  } else if (e.data?.type === 'kb-result' && A.link === e.origin && A.K && !A.needPw) {
+    try {
+      const changed = await acceptBundle({ env: e.data.env });
+      A.linkMessage = changed ? '电脑已返回最新进度，请看下方同步状态。' : '收到回执，请核对当前版本。';
+      A.via = '同一 Wi-Fi'; A.offline = false;
+      if (route.name === 'log' && !pinned()) render();
+      else toast(A.linkMessage);
+    } catch { toast('电脑回执无法校验，操作已保留', 'err'); }
+  }
+});
+window.addEventListener('load', () => {
+  if (window.opener && location.hash === '#log') window.opener.postMessage({ type: 'kb-ready' }, '*');
+});
+
 // ---------- 点击 ----------
 const ACT = {
+  'lan-export': () => sendLocal(true),
+  'lan-send': () => sendLocal(false),
+  recover: (e, d) => recoverTake(d.mk),
+  'edit-progress': (e, d) => editProgress(d.id),
+  read: async (e, d) => { if (await editFields(M.byId[d.id], { readRev: M.scripts[d.id].rev })) render(); },
+  resolve: (e, d) => resolveMobile(d),
   rec: (e, d) => { const t = M.byId[d.id]; if (t) recWithCamera(t); },
   penddone: () => pendFinish('done'),
   pendvoid: () => pendFinish('void'),
   pendp: () => closeSheet(),
   sheetclose: () => closeSheet(),
   push: () => pushEvents().then(() => render()),
-  refresh: () => refresh().then(() => toast(A.offline ? '没网，刷新不了' : '已是最新', A.offline ? 'err' : 'ok')),
+  refresh: () => refresh().then(() => toast(A.offline ? '无法确认更新，当前显示本机缓存' : A.next ? '退出当前页后换新版' : '已检查同步包', A.offline ? 'err' : 'ok')),
   mfix: (e, d) => fixSheet(d.mk),
   mvoid: async (e, d) => { closeSheet(); await voidMark(d.mk); toast('这次不算了', 'ok'); render(); },
   mre: (e, d) => { closeSheet(); pickTopic('其实录的是哪条？', async t => { if (!t) return; await fixMark(d.mk, t); toast(`改成 ${t.id} 了`, 'ok'); render(); }); },
   logout: async () => {
-    const willLose = pendCount() && A.data && A.data.gh && A.data.gh.token;
-    if (willLose && !confirm(`还有 ${pendCount()} 件开录记录没传到电脑，退出就丢了。确定？`)) return;
+    if (A.takes?.length || unsaved.size) return toast('请先在记录页处理本机录像', 'err');
+    const willLose = pendCount();
+    if (willLose && !confirm(`还有 ${pendCount()} 项操作没收到电脑确认，退出就丢了。确定？`)) return;
     if (!willLose && !confirm('退出并删掉这台设备上的密码和文案？')) return;
     await KV.del('keys'); await KV.del('env'); await KV.del('events'); LS.del('pend');
     A.K = null; A.data = null; A.events = []; A.pend = null; A.needPw = true; render();

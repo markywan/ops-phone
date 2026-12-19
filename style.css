@@ -248,3 +248,19 @@ h1 .who-tags, .c .who-tags { margin-left: 6px; }
 .pip .steps li { margin: 4px 0; }
 #piphold { position: fixed; left: 0; bottom: 0; width: 2px; height: 2px; overflow: hidden; opacity: .01; pointer-events: none; }
 #piphold video { width: 2px; height: 2px; }
+
+.count .cancel-count { position: absolute; top: 65%; pointer-events: auto; }
+.review { overflow-y: auto; }
+.review video { min-height: 100px; }
+.review .btn { min-height: 44px; padding: 8px; font-size: 14px; }
+
+#new-version, .cam-intro { position: fixed; top: calc(8px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: 120; border-radius: 10px; background: #132d28ed; color: white; font-size: 13px; padding: 6px 12px; width: max-content; max-width: 88vw; pointer-events: none; }
+.cam-intro { top: 10%; z-index: 5; }
+
+.sync-link { display: block; font-size: 14px; color: var(--green); }
+.sync-form { max-height: 90dvh; overflow-y: auto; }
+.sync-form label { display: block; margin: 14px 0; }
+.sync-form textarea, .sync-form select, .sync-form input[type=date] { font: inherit; display: block; width: 100%; max-width: 100%; min-width: 0; margin-top: 5px; padding: 10px; border: 1px solid #c5cfc9; background: white; color: #18342a; border-radius: 10px; }
+.sync-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+.sync-actions .btn, .sync-form .btn { min-height: 44px; }
+.sync-note { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }

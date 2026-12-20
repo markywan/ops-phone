@@ -31,7 +31,9 @@ function toast(msg, kind = '') {
   setTimeout(() => el.remove(), kind === 'err' ? 6000 : 3000);
 }
 const isIPad = () => /iPad/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-const devName = () => LS.get('dev', '') || (isIPad() ? 'iPad' : /iPhone/.test(navigator.userAgent) ? 'iPhone' : '手机');
+const harmony = () => /OpenHarmony|HarmonyOS|HuaweiBrowser|HUAWEI/i.test(navigator.userAgent) || LS.get('pura', false);
+const devName = () => LS.get('dev', '') || (isIPad() ? 'iPad' : /iPhone/.test(navigator.userAgent) ? 'iPhone' :
+  LS.get('pura', false) || /Pura\s*80\s*Ultra/i.test(navigator.userAgent) ? 'Pura 80 Ultra' : harmony() ? '鸿蒙手机' : '手机');
 const standalone = () => window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
 
 // ---------- 本机存储（IndexedDB；用不了就退回 localStorage） ----------
@@ -178,7 +180,7 @@ async function refresh(quiet) {
   } else renderTop();
 }
 
-const APP_V = '12-20b';   // 和 sw.js 的 V 一起改，页面上显示，方便看手机是不是新版
+const APP_V = '12-21b';   // 和 sw.js 的 V 一起改，页面上显示，方便看手机是不是新版
 async function boot() {
   if ('serviceWorker' in navigator) {
     // 新版装好接手时自动刷新一次（在边看边录页、正在滚稿就不刷，下次打开再换）
@@ -190,6 +192,12 @@ async function boot() {
     navigator.serviceWorker.register('sw.js').then(r => r && r.update && r.update()).catch(() => { });
   }
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) { }
+  if (harmony() && !LS.get('dev', '')) {
+    try {
+      const hint = await navigator.userAgentData?.getHighEntropyValues?.(['model']);
+      if (/Pura\s*80\s*Ultra/i.test(hint?.model || '')) LS.set('pura', true);
+    } catch {}
+  }
   await listTakes();
   const fallback = LS.get('kv.events');
   A.events = fallback || (await KV.get('events')) || [];
@@ -202,16 +210,16 @@ async function boot() {
   }
   if (!A.data && !A.K) A.needPw = true;
   render();
-  refresh(true);
+  refresh(true).then(() => resumeTransfers());
   setInterval(() => { if (document.visibilityState === 'visible') refresh(true); }, 5 * 60 * 1000);
   const checkDay = () => {
     if (!document.hidden && A.data && !A.needPw && M.asOf !== today() && !pinned()) render();
   };
   setInterval(() => { checkDay(); pushEvents(); }, 60 * 1000);
-  window.addEventListener('online', () => refresh(true));
+  window.addEventListener('online', () => { refresh(true); resumeTransfers(); });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
-    checkDay();
+    checkDay(); resumeTransfers();
     if (route.name === 'p' || route.name === 'cam') wake(true);
     if (route.name === 'cam') resumePreview();
     if (Date.now() - A.fetchedAt > 60 * 1000) refresh(true);
@@ -711,6 +719,7 @@ function parseRoute() {
 }
 window.addEventListener('hashchange', () => render());
 function leaving(prev) {
+  window.duo?.close();
   if (prev.name === 'p' || prev.name === 'cam') { wake(false); if (PR.p) { PR.p.destroy(); PR.p = null; } }
   if (prev.name === 'cam') camClose();
   if (prev.name === 'pip') clearPip();
@@ -772,7 +781,7 @@ function pageLock(el) {
       const d = await openEnv(A.env, K);
       A.K = K; A.keyRec = rec; A.data = d; A.needPw = false; A.saltChanged = false; A.fetchedAt = Date.now();
       await KV.set('keys', rec); await KV.set('env', A.env);
-      build(); render(); pushEvents();
+      build(); render(); pushEvents(); resumeTransfers();
     } catch (err) {
       $('#pwerr').textContent = /密码不对/.test(err.message) ? '密码不对，再试一次' : (A.env ? '解不开：' + err.message : '连不上，第一次打开要有网');
       $('#pwbtn').disabled = false; $('#pwbtn').textContent = '打开';
@@ -963,6 +972,41 @@ async function resolveMobile(d) {
 }
 
 // ---------- 一条题 ----------
+// 系统相机返回的文件必须由用户选定。仅此文件归到打开相机时选择的文案。
+async function importCamera(t, f, status) {
+  if (!f?.size || C.busy) return;
+  if (!/\.(mp4|mov|m4v|webm)$/i.test(f.name)) return toast('请选择 MP4、MOV 或 WebM 原片', 'err');
+  if (!confirm('将刚选的 ' + f.name + ' 归入 ' + t.id + '「' + coverOf(t) + '」？' +
+    (autoDestination() ? '确认后会按自动传片设置发送到已配对的电脑。' : '可以回看后再传。'))) return;
+  C.busy = 'import';
+  const preview = document.createElement('video'), url = URL.createObjectURL(f);
+  try {
+    preview.muted = true; preview.playsInline = true; preview.preload = 'metadata'; preview.src = url;
+    await waitMeta(preview);
+    const duration = Number.isFinite(preview.duration) ? preview.duration : 0;
+    const t1 = nowSec(), type = f.type || (/\.mov$/i.test(f.name) ? 'video/quicktime' : /\.webm$/i.test(f.name) ? 'video/webm' : 'video/mp4');
+    const meta = { mk:newMk(), id:t.id, label:coverOf(t), dev:devName(), t0:t1-duration, t1, type, size:f.size,
+      w:preview.videoWidth, h:preview.videoHeight, native:true };
+    const take = { meta, written: Promise.resolve(), chunks: [] };
+    for (let pos=0; pos<f.size; pos+=4*1024*1024) {
+      status.textContent = '保存原片到本机 ' + Math.floor(pos/f.size*100) + '%，请保持页面打开';
+      storeChunk(take, f.slice(pos, pos+4*1024*1024, type));
+      await take.written;
+      if (take.failed) break;
+    }
+    meta.count = take.chunks.length;
+    if (!take.failed) await takeDB(kv => kv.put(meta, 'take:' + meta.mk)).catch(()=>{take.failed=true;});
+    if (take.failed) unsaved.set(meta.mk,{meta,blob:f});
+    await listTakes();
+    status.textContent = '原片由你选择，工作台不会删除相册文件。';
+    camReview(meta, f, true);
+  } catch {
+    C.busy = ''; status.textContent = '未能保存，请保留原片，从扫码页重新选择。';
+  } finally {
+    preview.removeAttribute('src'); preview.load(); URL.revokeObjectURL(url);
+  }
+}
+
 function pageTopic(el) {
   const t = M.byId[route.arg];
   if (!t) { el.innerHTML = topBar('找不到这条', '', '#today') + '<div class="wrap"><div class="card"><div class="empty">电脑上可能删了或改了编号。</div></div></div>'; return; }
@@ -985,6 +1029,8 @@ function pageTopic(el) {
       <a class="btn pri" href="#p/${esc(t.id)}"><span>▶</span>提词</a>
       <button class="btn red" data-act="rec" data-id="${esc(t.id)}"><span>●</span>系统相机</button>
     </div>
+    ${harmony() ? `<label class="btn block pri">用华为相机拍摄并带回原片<input hidden id="native-video" type="file" accept="video/*" capture="environment"></label>
+    <p id="native-note" class="small muted">由系统打开相机或选片页，拍完确认本遍归属。用「边看边录」可以同屏提词。</p>` : ''}
     <p class="small muted">想看实时画面，选「边看边录」。用系统相机时在相机 App 里取景，网页只记时间。小窗只显示提词。</p>
     ${syncTopic(t, sc)}
     ${meta.notes ? `<div class="note">📌 录前提醒：${inline(meta.notes)}</div>` : ''}
@@ -1000,6 +1046,10 @@ function pageTopic(el) {
     <div class="card"><h2>这条的录制记录 <span class="n">${ms.filter(m => !m.void).length} 次</span></h2>
       <div class="marks">${ms.map(markRow).join('') || '<div class="empty">还没录过。点「开录」会记下时间，回到电脑按这个时间把视频归到这条。</div>'}</div></div>
   </div>`;
+  $('#native-video')?.addEventListener('change', e => {
+    const f = e.target.files?.[0]; e.target.value = '';
+    importCamera(t, f, $('#native-note'));
+  });
 }
 function markRow(m) {
   const st = m.void ? '不算' : m.n ? `已进电脑 ${m.n} 段` : m.t1 ? '等原片进电脑' : '仅开录，未确认录完';
@@ -1025,7 +1075,7 @@ function pendBadge() {
 }
 function cameraShortcut(delay) {
   clearTimeout(shortcutTimer);
-  const sc = LS.get('shortcut', '');
+  const sc = harmony() ? '' : LS.get('shortcut', '');
   if (sc) shortcutTimer = setTimeout(() => {
     if (A.pend && !document.hidden) location.href = 'shortcuts://run-shortcut?name=' + encodeURIComponent(sc);
   }, delay);
@@ -1042,7 +1092,7 @@ async function recWithCamera(t) {
 function showPend() {
   const p = A.pend; if (!p) return;
   const t = M.byId[p.id];
-  const sc = LS.get('shortcut', '');
+  const sc = harmony() ? '' : LS.get('shortcut', '');
   const sh = $('#sheet');
   sh.innerHTML = `<div class="box">
     <button class="btn sm" style="float:right" data-act="pendhide">收起</button>
@@ -1050,7 +1100,7 @@ function showPend() {
     <div class="small muted">${hm(p.t0)} 开始计时 · 在相机 App 里取景和录像</div>
     <div class="big-time" id="pend-t">${fmtSec(nowSec() - p.t0)}</div>
     <ol class="steps">
-      <li>${isIPad() ? '这台平板当提词器：点「去提词」开始滚屏；用手机的相机录。' : '按手机侧面的<b>相机控制键</b>（或锁屏右下角的相机）打开相机，切到「视频」录。'}</li>
+      <li>${isIPad() ? '这台平板当提词器：点「去提词」开始滚屏；用手机的相机录。' : harmony() ? '打开华为相机，在「录像」拍完后返回这里。' : '按手机侧面的<b>相机控制键</b>（或锁屏右下角的相机）打开相机，切到「视频」录。'}</li>
       <li>同一条录几遍都行，全录完再回到这里点「录完了」。</li>
     </ol>
     <div class="btns" style="margin-bottom:8px">
@@ -1089,6 +1139,7 @@ function pagePrompt(el) {
       </div>
       <div class="more ${LS.get('pMore', false) ? '' : 'hidden'}" id="more1">${promptSettings('p')}</div>
     </div></div>`;
+  window.duo?.mount(false, t);
   const pr = PR.p = new Prompter($('#prompter'));
   pr.setBlocks(promptBlocks(t)); applyFace(pr.box);
   const btn = $('#pplay');
@@ -1118,13 +1169,14 @@ function pagePrompt(el) {
 
 // ---------- 边看边录（网页里用摄像头录；提词贴在屏幕最上面、靠近前置摄像头，字不会录进视频） ----------
 const C = { seq: 0, stoppedAt: 0, frames: 0, f0: 0, fps: 0, w: 0, h: 0, diag: [], narrow: false, stream: null, out: null, rec: null, chunks: [], facing: LS.get('facing', 'user'), mark: null, t0: 0, timer: null, blob: null, url: '', bps: 10e6, land: null, rotT: 0 };
-function pickMime() {
-  if (!window.MediaRecorder) return null;
-  for (const m of ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'])
-    if (MediaRecorder.isTypeSupported(m)) return m;
-  return '';
+function recordingFormats() {
+  if (!window.MediaRecorder) return [];
+  const options = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4',
+    'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+  return options.filter(m => MediaRecorder.isTypeSupported?.(m)).concat('');
 }
 function stopStream() {
+  clearInterval(C.meter);
   pipeStop();
   if (C.stream) { C.stream.getTracks().forEach(x => x.stop()); C.stream = null; C.stoppedAt = Date.now(); }
   C.out = null;
@@ -1190,7 +1242,7 @@ const camSay = t => { const x = $('#caminfo'); if (x) x.textContent = t; };
 //   试画面只在同一路摄像头上改尺寸（applyConstraints），不再关了重开；
 //   真要重开（换前后、换横竖）时先空 0.6 秒；每一步都有时限，画面没出来就重开一次，再不行就说清楚怎么办。
 const camAudio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
-const camKey = vert => `${C.facing}-${vert ? 'v' : 'h'}-${LS.get('camQ', '4k')}-${innerWidth > innerHeight ? 'l' : 'p'}`;
+const camKey = vert => `${harmony() ? 'hm-' : ''}${C.facing}-${vert ? 'v' : 'h'}-${LS.get('camQ', '4k')}-${innerWidth > innerHeight ? 'l' : 'p'}`;
 // 等画面真的出来（有尺寸、开始走帧），最多 ms 毫秒；出来了返回 true
 function camFrames(v, ms) {
   return new Promise(res => {
@@ -1260,7 +1312,14 @@ async function openCam() {
   const tell = (r, d) => `要 ${r.width.ideal}×${r.height.ideal}${r.aspectRatio ? '（比例 ' + (+r.aspectRatio.ideal).toFixed(2) + '）' : ''} → ${d ? '给 ' + d.w + '×' + d.h : '换不了'}`;
   camSay('正在打开摄像头…');
   C.diag = [];
-  let cur = { req: first, d: await camGet(first, my) }; if (!cur.d) return;
+  let cur;
+  try { cur = { req: first, d: await camGet(first, my) }; }
+  catch (err) {
+    if (!['OverconstrainedError', 'ConstraintNotSatisfiedError', 'NotSupportedError'].includes(err.name)) throw err;
+    const lower = { width: { ideal: vert ? 720 : 1280 }, height: { ideal: vert ? 1280 : 720 } };
+    cur = { req: lower, d: await camGet(lower, my) };
+  }
+  if (!cur.d) return;
   C.diag.push(tell(first, cur.d));
   if (!fit) {
     let best = cur;
@@ -1317,15 +1376,52 @@ async function openCam() {
     const rg = x => x && x.max ? `${x.min != null ? +(+x.min).toFixed(2) : '?'}–${+(+x.max).toFixed(2)}` : '没说';
     C.diag.push(`相机说能给：宽 ${rg(cp.width)}，高 ${rg(cp.height)}，比例 ${rg(cp.aspectRatio)}，焦距 ${rg(cp.zoom)}`);
   } catch (e) { }
+  window.duo?.updateVideo();
+  watchInput(my, tr);
   const dg = $('#camdiag'); if (dg) dg.textContent = '相机信息（发我截图用）：' + C.diag.join('；') + `；网页版本 ${APP_V}`;
   const less = q === '4k' && !CP.cv && Math.max(s.width || vw, s.height || vh) < 3800 ? '（这台设备网页里最高只给到这些）' : '';
   const info = $('#caminfo');
-  if (info) info.textContent = `${w || '?'}×${h || '?'} ${vert ? '竖屏' : '横屏'}${s.frameRate ? ' ' + Math.round(s.frameRate) + ' 帧' : ''}${zoom > 1 ? ' 2×' + (lens ? '（镜头）' : '') : ''} · ${C.facing === 'user' ? '前置' : '后置'}${less}${how ? ' · ' + how : ''}${C.narrow ? ' · iPhone 只给网页横画面，竖着只能裁中间；要更宽请选横屏，或用相机 App 录' : ''} · 字只在屏幕上，不会录进视频 · 网页 ${APP_V}`;
+  if (info) info.textContent = `${w || '?'}×${h || '?'} ${vert ? '竖屏' : '横屏'}${s.frameRate ? ' ' + Math.round(s.frameRate) + ' 帧' : ''}${zoom > 1 ? ' 2×' + (lens ? '（镜头）' : '') : ''} · ${C.facing === 'user' ? '前置' : '后置'}${less}${how ? ' · ' + how : ''}${C.narrow ? ' · 当前相机只给网页横画面，竖着只能裁中间；要更宽请选横屏，或用相机 App 录' : ''} · 字只在屏幕上，不会录进视频 · 网页 ${APP_V}`;
 }
+function watchInput(my, tr) {
+  const el = $('#preflight'), pr = PR.p;
+  if (!el || !pr || !C.stream?.getAudioTracks().length) {
+    if (el) el.textContent = '麦克风不可用，请检查权限';
+    return;
+  }
+  const gate = pr.gate || (pr.gate = new VoiceGate());
+  gate.attach(C.stream).catch(() => {});
+  let space = '空间未知';
+  navigator.storage?.estimate?.().then(s => {
+    if (s.quota) space = '约可存 ' + Math.floor((s.quota - s.usage) * 8 / (C.bps + 160000) / 60) + ' 分钟';
+  }).catch(() => {});
+  const tick = () => {
+    if (my !== C.seq || !el.isConnected) return;
+    if (gate.an && !pr.playing) gate.sample(performance.now());
+    const live = t => t.readyState === 'live' && t.enabled && !t.muted;
+    const level = gate.ctx?.state !== 'running' || !gate.an ? '待测' : gate.level > 0.0001 ? '有声' : '安静';
+    const sound = C.stream?.getAudioTracks().some(live) ? level : '中断';
+    el.textContent = (live(tr) && !$('#live').paused ? '画面正常' : '画面中断') + ' · 麦克风' + sound + ' · ' + space;
+  };
+  tick(); C.meter = setInterval(tick, 500);
+}
+
+function makeRecorder(stream) {
+  let last;
+  for (const mime of recordingFormats()) {
+    try {
+      return new MediaRecorder(stream, { mimeType: mime || undefined, videoBitsPerSecond: C.bps, audioBitsPerSecond: 160000 });
+    } catch (err) {
+      if (err.name !== 'NotSupportedError' && !(err instanceof TypeError)) throw err;
+      last = err;
+    }
+  }
+  throw last || Error('请改用系统相机');
+}
+
 function pageCam(el) {
   const t = M.byId[route.arg];
   if (!t) { location.hash = 'today'; return; }
-  const mime = pickMime();
   el.innerHTML = `<div class="cam">
     <video class="live" id="live" playsinline webkit-playsinline muted autoplay disablepictureinpicture></video>
     <a class="cam-exit" aria-label="退出取景" href="#t/${esc(t.id)}">× 退出</a>
@@ -1340,14 +1436,16 @@ function pageCam(el) {
         <button class="shoot" id="cshoot" aria-label="开始录"></button>
         <div class="side right"><button class="btn" id="cplay">▶ 滚屏</button></div>
       </div>
+      <div class="info" id="preflight" style="text-align:center;color:#9ee0bc"></div>
       <div class="info" id="caminfo" style="text-align:center">正在打开摄像头…</div>
     </div></div>`;
-  if (mime === null || !navigator.mediaDevices?.getUserMedia) {
-    $('#caminfo').textContent = '无法在这个页面录像，请用 Safari 打开 HTTPS 看稿页，或退出后选「系统相机」';
+  if (!window.MediaRecorder || !navigator.mediaDevices?.getUserMedia) {
+    $('#caminfo').textContent = '请在手机浏览器打开 HTTPS 看稿页并允许相机和麦克风，或退出后选「系统相机」';
     $$('.cam button').forEach(b => { b.disabled = true; });
     return;
   }
   $('#cretry').onclick = () => { if (C.busy) return toast('请先停止录制'); openCam().catch(camErr); };
+  window.duo?.mount(true, t);
   const intro = document.createElement('div'); intro.className = 'cam-intro';
   const sc = M.scripts[t.id];
   intro.textContent = (sc?.mtime ? new Date(sc.mtime * 1000).toLocaleString() + ' · ' : '') + (promptBlocks(t)[0]?.text || '').slice(0, 38);
@@ -1367,10 +1465,12 @@ function pageCam(el) {
     $('#cflip').textContent = '⟲ ' + (C.facing === 'user' ? '后置' : '前置');
     try { await openCam(); } catch (err) { camErr(err); }
   });
-  $('#cshoot').addEventListener('click', async () => {
+  $('#cshoot').addEventListener('click', async e => {
     if (C.busy === 'recording') { if (Date.now() - C.t0 > 400) camStop(); return; }
     if (C.busy) return;
     const seq = C.seq;
+    pr.gate?.prime();
+    C.remoteCount = !e.isTrusted; // 双机按钮通过 click() 触发，断开时只取消遥控倒数。
     C.busy = 'count'; intro.remove();
     try {
       if (!C.out || !C.w || !C.h) throw Error('摄像头还没有画面');
@@ -1381,13 +1481,15 @@ function pageCam(el) {
       if (seq !== C.seq) return;
       if (storage?.quota && storage.quota - storage.usage < 64 * 1024 * 1024)
         throw Error('网页剩余空间不足 64 MB，请先导出旧录像或用系统相机');
+      const need = (C.bps + 160000) * Math.max(60, pr.left()) / 8;
+      if (storage?.quota && storage.quota - storage.usage < need && !confirm('按当前画质估算，剩余空间可能录不完整篇。仍要继续吗？')) return;
       await countdown($('.cam'));
       if (seq !== C.seq || route.name !== 'cam') return;
       const live = tr => tr.readyState === 'live' && tr.enabled && !tr.muted;
       if (!C.stream.getAudioTracks().some(live) || !C.stream.getVideoTracks().some(live) ||
           !C.out.getVideoTracks().some(live) || $('#live').paused || !$('#live').videoWidth) throw Error('请检查画面和麦克风权限');
-      const rec = new MediaRecorder(C.out, { mimeType: mime || undefined, videoBitsPerSecond: C.bps, audioBitsPerSecond: 160000 });
-      const meta = { id: t.id, label: coverOf(t), mk: newMk(), dev: devName(), t0: nowSec(), type: rec.mimeType || mime, w: C.w, h: C.h };
+      const rec = makeRecorder(C.out);
+      const meta = { id: t.id, label: coverOf(t), mk: newMk(), dev: devName(), t0: nowSec(), type: rec.mimeType || '', w: C.w, h: C.h };
       const take = { meta, seq, chunks: [], written: Promise.resolve() };
       rec.ondataavailable = e => { if (e.data?.size) storeChunk(take, e.data); };
       rec.onerror = () => { if (rec === C.rec) camStop(true); };
@@ -1435,7 +1537,7 @@ async function resumePreview() {
 }
 function camErr(err) {
   const x = $('#caminfo');
-  const why = err && err.name === 'NotAllowedError' ? '没给摄像头和麦克风权限：Safari 地址栏左边「大小」→ 网站设置 → 相机、麦克风选允许' : '摄像头打不开：' + (err && err.message || err);
+  const why = err && err.name === 'NotAllowedError' ? '请在系统和浏览器的网站权限里允许相机和麦克风' : '摄像头打不开：' + (err && err.message || err);
   if (x) x.textContent = why + '。可以点「重开预览」或左上角退出。';
 }
 // 索引与对应分片同一次事务提交。断电后只能看到已完整提交的前缀。
@@ -1508,6 +1610,7 @@ async function finishTake(take) {
   await take.written;
   m.count = take.chunks.length;
   const blob = new Blob(take.chunks, { type: m.type || 'video/mp4' });
+  m.size = blob.size;
   if (blob.size && !take.failed) {
     try { await takeDB(kv => kv.put(m, 'take:' + m.mk)); } catch { take.failed = true; }
   }
@@ -1516,7 +1619,7 @@ async function finishTake(take) {
   await listTakes();
   C.busy = '';
   if (!blob.size) return toast('没收到画面，未记为录完，请重试', 'err');
-  if (route.name === 'cam' && C.seq === take.seq) camReview(m, blob);
+  if (route.name === 'cam' && C.seq === take.seq) camReview(m, blob, true);
   else {
     toast('录像已中断，请在「记录」检查可恢复片段', 'err');
     if (['today', 'log'].includes(route.name)) render();
@@ -1535,12 +1638,11 @@ function reviewWarning(v, seconds, played) {
   if (played && v.audioTracks?.length === 0) return '回看未检测到音轨。请导出后检查声音。';
   return '';
 }
-function camReview(m, blob) {
-  const { id, mk } = m, type = blob.type.split(';')[0];
-  const name = `${id}_${mk}.${/mp4/.test(type) ? 'mp4' : 'webm'}`;
+function camReview(m, blob, fresh = false) {
+  const { id, mk } = m, file = takeFile(m, blob), name = file.name;
   const box = document.createElement('div'); box.className = 'review';
   C.busy = 'review'; C.blob = blob; C.url = URL.createObjectURL(blob);
-  const review = C.review = { box, saving: false };
+  const review = C.review = { mk, m, box, saving: false };
   box.innerHTML = `<button class="btn" id="rclose">× 关闭回看，保留草稿</button>
     <div class="row" style="border:0;color:#fff"><b>${esc(m.label || id)}</b>
     <span class="muted small">${m.w}×${m.h} · ${m.fps ? m.fps + ' 帧 · ' : ''}${(blob.size / 1e6).toFixed(1)} MB · ${fmtSec(m.t1 - m.t0)}</span></div>
@@ -1562,21 +1664,28 @@ function camReview(m, blob) {
   player.audioTracks?.addEventListener('addtrack', check);
   document.body.appendChild(box);
   $('#rsave', box).onclick = async () => {
-    const file = new File([blob], name, { type });
     try {
       if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file], title: name });
       else { const a = document.createElement('a'); a.href = C.url; a.download = name; a.click(); }
       $('#review-note', box).textContent = '导出操作已返回，核实文件能正常回放后再点完成。';
     } catch (err) { toast(err.name === 'AbortError' ? '已取消，可以再试' : '导出失败，请重试', 'err'); }
   };
-  const keepMark = async () => {
-    const old = marksAll().find(x => x.mk === mk);
-    if (!old) await addEvent({ ev: 'start', mk, id, label: m.label, t: m.t0, dev: m.dev, how: 'web' });
-    if (!old?.t1) await addEvent({ ev: 'end', mk, t: m.t1 });
-    if (A.storageError) throw Error('记录未保存，请先导出原片');
-  };
+  const keepMark = () => keepTake(m);
+  if (fresh && autoDestination() && !m.interrupted && !unsaved.has(mk) && m.t1 - m.t0 >= (M.cfg.min_seconds ?? 20)) {
+    const status = $('#review-note', box);
+    status.textContent = '正在检查原片…';
+    player.addEventListener('loadedmetadata', () => {
+      if (C.review !== review || review.saving || !autoDestination()) return;
+      if (!player.videoWidth || reviewWarning(player, m.t1 - m.t0, false)) {
+        status.textContent = '请先核对回看，原片尚未自动传出。'; return;
+      }
+      transferPending(mk, autoDestination());
+      status.textContent = '已排队。请保持看稿页和扫码页打开，断线后重新扫码可续传。';
+      resumeTransfers(m, blob);
+    }, { once: true });
+  }
   $('#rsend', box).onclick = async () => {
-    if (review.saving) return;
+    if (review.saving || sending === mk) return toast('正在传送这遍');
     const note = $('#review-note', box);
     if (!A.link || !window.opener || window.opener.closed) {
       note.textContent = '请先存好原片。点「稍后处理」，同一 Wi-Fi 下扫电脑传片码，点「同步进度」，在「记录」里打开本遍再传。也可扫码选视频。';
@@ -1586,12 +1695,22 @@ function camReview(m, blob) {
     review.saving = true;
     try {
       await keepMark();
-      await sendTake(new File([blob], name, { type }), m, note);
+      await sendTake(file, m, note);
+      transferPending(mk, null);
     } catch (err) { note.textContent = err.message + '。请保留原片，重新扫码可以续传。'; }
     finally { review.saving = false; }
   };
   const complete = async mode => {
-    if (review.saving || !confirm(mode === 'drop' ? '确认作废并清除这一遍的本机草稿？' : '已在相册或文件里找到这一遍，确认能播放？确认后清除网页草稿，保留拍摄记录。')) return;
+    if (sending === mk) return toast('传片中，可先关闭回看');
+    if (review.saving) return;
+    if (mode !== 'drop' && LS.get('sendQueue', {})[mk]) {
+      closeReview();
+      toast('这遍仍待传，已保留本机草稿');
+      if (mode === 'again') location.hash = 'cam/' + id;
+      else location.hash = 'log';
+      return;
+    }
+    if (!confirm(mode === 'drop' ? '确认作废并清除这一遍的本机草稿？' : '已在相册或文件里找到这一遍，确认能播放？确认后清除网页草稿，保留拍摄记录。')) return;
     review.saving = true;
     try {
       if (mode !== 'drop') await keepMark();
@@ -1599,6 +1718,7 @@ function camReview(m, blob) {
       if (A.storageError) throw Error('操作未保存');
       try { await takeDB(kv => { kv.delete('take:' + mk); kv.delete(chunkRange(mk)); }); }
       catch (err) { if (!unsaved.has(mk)) throw err; }
+      transferPending(mk, null);
       unsaved.delete(mk);
       await listTakes(); closeReview();
       if (mode === 'again' && route.name === 'cam') return;
@@ -1631,6 +1751,8 @@ function pageLog(el) {
     <div class="card"><h2>同一 Wi-Fi 同步</h2>
       <div id="lan-link" ${A.link ? '' : 'hidden'}><p class="small">仅在刚扫过自己电脑的传片码后使用。对端　${esc(A.link || '')}</p>
       <button class="btn pri block" data-act="lan-send">和这台电脑同步</button></div>
+      ${A.link || autoDestination() ? `<button id="auto-transfer" class="btn block" data-act="auto-transfer">${autoDestination() ? '关闭自动传片' : '启用自动传片'}</button>
+      <p class="small muted">${autoDestination() ? '仅传到 ' + esc(autoDestination()) + '。' : ''}仅新录且正常结束、达到最低时长的口播参与自动传片。保留两个页面。待传 ${Object.keys(LS.get('sendQueue',{})).length} 遍。</p>` : ''}
       <p id="lan-msg" class="small" role="status">${esc(A.linkMessage || '')}</p>
       <details><summary>用加密文件回传</summary><p class="small">从这里导出后，扫电脑传片码选择该文件。无需提供密码或登录凭证。</p>
       <button class="btn sm" data-act="lan-export">导出加密进度包</button></details></div>
@@ -1681,8 +1803,10 @@ function pageSet(el) {
       <div class="btns" style="display:flex;gap:8px;margin:10px 0 4px"><button class="btn sm" data-act="refresh">立即刷新</button></div></div>
     <div class="card"><h2>这台设备</h2>
       <label class="small">名字（记录里分得清是手机还是平板录的）<input class="search" id="s-dev" value="${esc(devName())}"></label>
-      <label class="small">打开相机的快捷指令名（可选）<input class="search" id="s-sc" placeholder="比如：口播开相机" value="${esc(LS.get('shortcut', ''))}"></label>
-      <div class="small muted">填了以后点「系统相机」会顺手跑这个快捷指令。快捷指令里只放一个动作「打开相机」，模式选「视频」。不填也行：按手机侧面的相机控制键一样。</div></div>
+      <div class="small muted">参数只保存在这台设备的当前浏览器。看不到具体型号时可确认一次。</div>
+      ${harmony() || devName() === '手机' ? '<button class="btn sm" id="pura-profile">这是 Pura 80 Ultra</button>' : ''}
+      ${harmony() ? '' : `<label class="small">打开相机的快捷指令名（可选）<input class="search" id="s-sc" placeholder="比如：口播开相机" value="${esc(LS.get('shortcut', ''))}"></label>
+      <div class="small muted">填了以后点「系统相机」会顺手跑这个快捷指令。快捷指令里只放一个动作「打开相机」，模式选「视频」。不填也行：按手机侧面的相机控制键一样。</div>`}</div>
     <div class="card"><h2>边看边录</h2>
       <div class="seg" style="margin-top:4px">${[['4k', '4K（设备给多少用多少）'], ['1080', '1080p'], ['720', '720p（省空间）']].map(([k, l]) => `<button data-q="${k}" class="${LS.get('camQ', '4k') === k ? 'on' : ''}">${l}</button>`).join('')}</div>
       <div class="small muted">网页里直接录：提词贴在屏幕最上面、靠近前置摄像头，露几行、宽多宽、说话才滚、听众头像都在录制页「⋯」里调。4K 开不开得出来看设备，录制页最下面会写实际画质。字只在屏幕上，不会录进视频。</div></div>
@@ -1692,7 +1816,10 @@ function pageSet(el) {
     <div class="small muted" style="text-align:center;margin:10px 0">口播看稿 · 运营台手机版 v1（2026-12-07）</div>
   </div>`;
   $('#s-dev').addEventListener('change', e => { LS.set('dev', e.target.value.trim()); toast('记下了', 'ok'); });
-  $('#s-sc').addEventListener('change', e => { LS.set('shortcut', e.target.value.trim()); toast('记下了', 'ok'); });
+  $('#pura-profile')?.addEventListener('click', () => {
+    LS.set('pura', true); LS.set('dev', 'Pura 80 Ultra'); render(); toast('已记住这台华为手机');
+  });
+  $('#s-sc')?.addEventListener('change', e => { LS.set('shortcut', e.target.value.trim()); toast('记下了', 'ok'); });
   $$('[data-q]', el).forEach(b => b.addEventListener('click', () => { LS.set('camQ', b.dataset.q); $$('[data-q]', el).forEach(x => x.classList.toggle('on', x === b)); }));
 }
 
@@ -2015,18 +2142,76 @@ async function progressPack(transfer) {
   return seal({ type: 'koubo-progress', transfer, events: A.events.filter(e => !e.conflict).slice(0, 3000).map(outgoing) }, A.K);
 }
 // 只有收到本次扫码电脑的加密回执，才向同一个窗口发送录像。
-async function sendTake(file, m, note) {
+// 仅本浏览器确认过的电脑能接收新遍次。队列只记草稿编号，每次发送仍要验证电脑的加密回执。
+function autoDestination() {
+  const link = LS.get('autoTransfer', null);
+  return A.K && !A.needPw && link?.salt === A.K.salt ? link.origin : '';
+}
+function takeFile(m, blob) {
+  const type = (blob.type || m.type || 'video/mp4').split(';')[0];
+  const ext = /quicktime/.test(type) ? 'mov' : /webm/.test(type) ? 'webm' : 'mp4';
+  return new File([blob], m.id + '_' + m.mk + '.' + ext, { type });
+}
+async function keepTake(m) {
+  const old = marksAll().find(x => x.mk === m.mk);
+  if (old && (old.void || old.id !== m.id)) throw Error('该遍已作废或更换选题，请核对');
+  if (!old) await addEvent({ ev: 'start', mk:m.mk, id:m.id, label:m.label, t:m.t0, dev:m.dev, how:'web' });
+  if (!old?.t1) await addEvent({ ev:'end', mk:m.mk, t:m.t1 });
+  if (A.storageError) throw Error('记录未保存，请先导出原片');
+}
+function transferPending(mk, dst) {
+  const queue = LS.get('sendQueue', {});
+  if (dst) queue[mk] = dst; else delete queue[mk];
+  LS.set('sendQueue', queue);
+}
+let sending = '', retryTimer;
+async function resumeTransfers(fresh, blob, attempt = 0) {
+  const dest = autoDestination();
+  if (!dest || !A.data || sending || dest !== A.link || !window.opener || window.opener.closed) return;
+  const queue = LS.get('sendQueue', {});
+  const m = fresh || A.takes?.find(v => queue[v.mk] === dest && !v.interrupted);
+  if (!m || queue[m.mk] !== dest) return;
+  const note = C.review?.mk === m.mk ? $('#review-note') : $('#lan-msg') || document.createElement('span');
+  sending = m.mk;
+  clearTimeout(retryTimer);
+  try {
+    const data = blob || new Blob(await takeDB(kv => kv.getAll(chunkRange(m.mk))), { type:m.type });
+    if (!data.size || (m.size && data.size !== m.size)) throw Error('分片不完整，请检查草稿');
+    if (autoDestination() !== dest || A.link !== dest) return;
+    await keepTake(m);
+    const filed = await sendTake(takeFile(m, data), m, note, dest);
+    transferPending(m.mk, null);
+    if (filed) note.textContent += ' · 手机草稿已保留';
+    if (!note.isConnected) toast(note.textContent);
+    retryTimer = setTimeout(() => resumeTransfers(), 300);
+  } catch (e) {
+    note.textContent = e.message + '。草稿保留，' + (attempt < 2 ? '正在重试…' : '回到同一 Wi-Fi 后请重开扫码页续传。');
+    if (attempt < 2) retryTimer = setTimeout(() => resumeTransfers(m, blob, attempt + 1), 1200 * (attempt + 1));
+  } finally { sending = ''; }
+}
+function toggleTransfer() {
+  if (autoDestination()) {
+    LS.del('autoTransfer'); LS.del('sendQueue'); clearTimeout(retryTimer);
+  } else {
+    if (!A.link || !window.opener || window.opener.closed) return toast('请先扫码连接 Mac');
+    if (!confirm('仅在可信 Wi-Fi 使用。以后正常录完的口播会自动保留并传到 ' + A.link + '，可能触发已有剪辑流程。原片在局域网内使用 HTTP 传输，手机保留草稿。开启吗？')) return;
+    LS.set('autoTransfer', {origin:A.link, salt:A.K.salt});
+  }
+  render();
+}
+
+async function sendTake(file, m, note, dest = '') {
   const tab = window.opener, origin = A.link;
   const ref = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
   const env = await progressPack({ ref, host: new URL(origin).host });
   note.textContent = '正在同步拍摄记录，请保持两个页面打开…';
   return new Promise((resolve, reject) => {
     let sent = false, finished = false, timer;
-    const finish = err => {
+    const finish = (err, filed) => {
       finished = true;
       clearTimeout(timer);
       window.removeEventListener('message', receive);
-      if (err) reject(err); else resolve();
+      if (err) reject(err); else resolve(filed);
     };
     const wait = () => {
       clearTimeout(timer);
@@ -2038,6 +2223,7 @@ async function sendTake(file, m, note) {
         try {
           const d = await openEnv(e.data.env, A.K);
           if (finished || d.transfer?.ref !== ref || sent) return;
+          if (dest && (dest !== autoDestination() || dest !== A.link || LS.get('sendQueue', {})[m.mk] !== dest)) throw Error();
           const receipt = d.marks?.[m.mk];
           if (!receipt?.t1 || receipt.void || receipt.how !== 'web' || receipt.id !== m.id) throw Error();
           sent = true;
@@ -2047,7 +2233,8 @@ async function sendTake(file, m, note) {
         } catch { finish(Error('未确认本遍拍摄记录')); }
       } else if (sent && e.data?.type === 'kb-upload' && e.data.ref === ref) {
         note.textContent = e.data.msg;
-        if (e.data.done) finish(); else wait();
+        if (e.data.done) finish(e.data.ok ? null : Error(e.data.msg || '未确认入库'), e.data.filed);
+        else wait();
       }
     };
     window.addEventListener('message', receive);
@@ -2076,6 +2263,7 @@ window.addEventListener('message', async e => {
   if (!window.opener || e.source !== window.opener || !/^http:\/\/(?:\d{1,3}\.){3}\d{1,3}(:\d+)?$/.test(e.origin)) return;
   if (e.data?.type === 'kb-connect' && location.hash === '#log') {
     A.link = e.origin;
+    resumeTransfers();
     if (!A.needPw && A.data && !pinned()) render();
   } else if (e.data?.type === 'kb-result' && A.link === e.origin && A.K && !A.needPw) {
     try {
@@ -2093,6 +2281,7 @@ window.addEventListener('load', () => {
 
 // ---------- 点击 ----------
 const ACT = {
+  'auto-transfer': toggleTransfer,
   'lan-export': () => sendLocal(true),
   'lan-send': () => sendLocal(false),
   recover: (e, d) => recoverTake(d.mk),
@@ -2120,6 +2309,7 @@ const ACT = {
     if (willLose && !confirm(`还有 ${pendCount()} 项操作没收到电脑确认，退出就丢了。确定？`)) return;
     if (!willLose && !confirm('退出并删掉这台设备上的密码和文案？')) return;
     await KV.del('keys'); await KV.del('env'); await KV.del('events'); LS.del('pend');
+    LS.del('autoTransfer'); LS.del('sendQueue');
     A.K = null; A.data = null; A.events = []; A.pend = null; A.needPw = true; render();
   },
 };

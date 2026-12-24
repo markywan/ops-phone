@@ -423,32 +423,41 @@ function isEnglishLine(l) {
 }
 // 选中的正文用于提词，展开对照不改变选择。
 function readingScript(id) {
-  const main = M.scripts[id], g = main?.gemini;
-  if (!g || ov(id).scriptRev !== g.rev) return main;
-  return { ...main, ...g, meta: { ...main.meta, tips: g.tips, est_seconds: null } };
+  const main = M.scripts[id], g = main?.drafts?.find(x => x.rev === ov(id).scriptRev);
+  return g ? { ...main, ...g, meta: { ...main.meta, tips: g.tips, est_seconds: null } } : main;
 }
 function readingLabel(id) {
   const sc = readingScript(id);
-  return sc?.gemini ? (sc.rev === sc.gemini.rev ? 'Gemini 版 · ' : 'Codex 定稿 · ') : '';
+  return sc?.drafts ? sc.name + ' · ' : '';
+}
+// 读过的那版还在不在：换选别的版本不算正文更新
+const bodyChanged = (id, rev) => !!rev && ![M.scripts[id], ...(M.scripts[id]?.drafts || [])].some(x => x?.rev === rev);
+// 一份稿拆成开场、每句英文（带后面的讲解）和收尾，两版段数不一样也能对上
+function draftParts(body) {
+  const p = body.split('\n\n### ')[0].split('\n\n'), say = [];
+  const isLine = x => x.includes('\n（');
+  const first = p.findIndex(isLine);
+  if (first < 0) return [['全文', p.join('\n')]];
+  for (const x of p.slice(first, -2)) isLine(x) ? say.push([x]) : say[say.length - 1].push(x);
+  return [['第一句', p[0]], ['这期教什么', p[1]], ['结尾预告', p[2]], ['场景引入', p.slice(3, first).join('\n')],
+    ...say.map((x, i) => [`第 ${i + 1} 句英文`, x.join('\n')]), ['收尾', p[p.length - 2]]];
+}
+function draftDiff(a, b) {
+  const x = new Map(draftParts(a.body)), y = new Map(draftParts(b.body));
+  const side = (v, text) => `<p><b>${esc(v.name)}</b>${text ? inline(text) : '（没有这段）'}</p>`;
+  return [...new Set([...x.keys(), ...y.keys()])].filter(k => x.get(k) !== y.get(k))
+    .sort((m, n) => (m === '收尾') - (n === '收尾'))
+    .map(k => `<div class="draft-pair"><strong>${k}</strong>${side(a, x.get(k))}${side(b, y.get(k))}</div>`).join('');
 }
 function scriptChoices(t, sc) {
-  if (!sc?.gemini) return '';
-  const main = M.scripts[t.id], g = sc.gemini;
-  const pick = (v, label) => `<button data-act="choose-script" data-id="${esc(t.id)}" data-rev="${esc(v.rev)}" aria-pressed="${v.rev === sc.rev}">${label}</button>`;
-  const parts = s => {
-    const p = s.body.split('\n\n### ')[0].split('\n\n'), first = p.findIndex(x => x.includes('\n（'));
-    return [p[1], p[2], p.slice(3, first).join('\n'), p.slice(first, -2), p[p.length - 2]];
-  };
-  const a = parts(main), b = parts(g);
-  const pair = (label, x, y) => `<div class="draft-pair"><strong>${label}</strong><p><b>Codex</b>${inline(x)}</p><p><b>Gemini</b>${inline(y)}</p></div>`;
-  const compare = ['这期教什么', '结尾预告', '场景引入'].map((title, i) => pair(title, a[i], b[i])).join('')
-    + a[3].map((line, i) => line === b[3][i] ? '' : pair(line.includes('\n（') ? '英文示范' : '教学衔接', line, b[3][i])).join('')
-    + pair('实用收尾', a[4], b[4]);
+  if (!sc?.drafts) return '';
+  const main = M.scripts[t.id], drafts = main.drafts;
+  const pick = v => `<button data-act="choose-script" data-id="${esc(t.id)}" data-rev="${esc(v.rev)}" aria-pressed="${v.rev === sc.rev}">${esc(v.name)}</button>`;
   return `<div class="drafts">
-    <div class="draft-pick" role="group" aria-label="选择录制稿">${pick(main, 'Codex 定稿')}${pick(g, 'Gemini 版')}</div>
-    <div class="draft-hint">提词跟随所选版本 · ${esc(g.source)}</div>
-    <details><summary>对照两版差异</summary>${compare}</details>
-    ${g.earlier ? `<details><summary>查看 Gemini 早期完整试写稿</summary><div class="draft-original">${inline(g.earlier)}</div></details>` : ''}
+    <div class="draft-pick" role="group" aria-label="选择录制稿">${[main, ...drafts].map(pick).join('')}</div>
+    <div class="draft-hint">提词跟随所选版本${sc.source ? ' · ' + esc(sc.source) : ''}</div>
+    ${drafts.map(v => `<details><summary>对照 ${esc(main.name)} 和 ${esc(v.name)}</summary>${draftDiff(main, v)}</details>`).join('')}
+    ${drafts.filter(v => v.earlier).map(v => `<details><summary>查看 ${esc(v.name)} 早期完整试写稿</summary><div class="draft-original">${inline(v.earlier)}</div></details>`).join('')}
   </div>`;
 }
 
@@ -904,7 +913,7 @@ function syncTopic(t, sc) {
     const a = pubFor(t, p);
     return a.date ? esc(p + (a.follow ? ' 随抖音' : '') + (a.sched ? ' 定时 ' + a.sched.replace('T', ' ') : ' 已登记 ' + a.date)) : '';
   }).filter(Boolean);
-  return `<div class="card sync-topic"><h2>拍摄进度 <span class="n">${sc?.rev ? o.readRev === sc.rev ? '这版已读' : o.readRev && !sc.gemini ? '正文已更新' : '未标已读' : ''}</span></h2>
+  return `<div class="card sync-topic"><h2>拍摄进度 <span class="n">${sc?.rev ? o.readRev === sc.rev ? '这版已读' : bodyChanged(t.id, o.readRev) ? '正文已更新' : '未标已读' : ''}</span></h2>
     <div class="small">${o.retake ? '需要重录 · ' : ''}${o.bestTake ? '已选最佳遍次 · ' : ''}${fi(t).raw} 段在电脑</div>
     ${o.note ? `<p class="sync-note">${esc(o.note)}</p>` : ''}
     ${pub.length ? `<div class="small muted">${pub.join(' · ')}</div>` : ''}
@@ -955,7 +964,7 @@ function syncConflicts() {
   return A.events.filter(e => e.conflict).map(e => {
     const sc = M.scripts[e.id];
     const text = v => e.key === 'scriptRev' && v
-      ? v === sc?.gemini?.rev ? 'Gemini 版' : v === sc?.rev ? 'Codex 定稿' : '旧版稿件'
+      ? [sc, ...(sc?.drafts || [])].find(x => x?.rev === v)?.name || '旧版稿件'
       : v === true ? '需要' : v === false ? '不需要' : v || '未设置';
     return `<div class="card sync-topic"><h2>${esc(e.id)} · ${esc(fieldNames[e.key])}有冲突</h2>
       <p class="sync-note">本机　${esc(text(e.value))}</p><p class="sync-note">电脑　${esc(text(remoteValue(e.id, e.key)))}</p>
